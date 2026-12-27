@@ -401,17 +401,21 @@ async fn handle_http_proxy(mut client: TcpStream, pool: Arc<SessionPool>) -> std
     let mut parts = first_line.split_whitespace();
     let method = parts.next().unwrap_or("");
     let raw_target = parts.next().unwrap_or("");
+    let version = parts.next().unwrap_or("HTTP/1.1");
 
-    let (target, is_connect) = if method.eq_ignore_ascii_case("CONNECT") {
+    let (target, is_connect, plain_request) = if method.eq_ignore_ascii_case("CONNECT") {
         let (h, p) = parse_host_port(raw_target, 443)?;
-        (to_target_addr(&h, p), true)
-    } else if let Some(rest) = raw_target
-        .strip_prefix("http://")
-        .or_else(|| raw_target.strip_prefix("HTTP://"))
-    {
-        let authority = rest.split('/').next().unwrap_or(rest);
+        (to_target_addr(&h, p), true, None)
+    } else if let Some((authority, origin_form)) = plain_http_origin_form(raw_target) {
         let (h, p) = parse_host_port(authority, 80)?;
-        (to_target_addr(&h, p), false)
+        let first_line_end = buf[..header_end]
+            .windows(2)
+            .position(|w| w == b"\r\n")
+            .map(|p| p + 2)
+            .unwrap_or(header_end);
+        let request =
+            rewrite_plain_http_request(method, &origin_form, version, &buf[first_line_end..filled]);
+        (to_target_addr(&h, p), false, Some(request))
     } else {
         client
             .write_all(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")
@@ -448,6 +452,10 @@ async fn handle_http_proxy(mut client: TcpStream, pool: Arc<SessionPool>) -> std
         if filled > header_end {
             tsend.write_all(&buf[header_end..filled]).await?;
         }
+    } else if let Some(request) = plain_request {
+        // RFC 9110 §9.3.1: a proxy MUST convert absolute-form request targets to
+        // origin-form before forwarding the request to the origin server.
+        tsend.write_all(&request).await?;
     } else {
         tsend.write_all(&buf[..filled]).await?;
     }
@@ -491,6 +499,46 @@ async fn handle_http_proxy(mut client: TcpStream, pool: Arc<SessionPool>) -> std
     Ok(())
 }
 
+/// Split an absolute-form plain HTTP request target (`http://host[:port][/path][?query]`)
+/// into its authority and the origin-form target that an origin server expects.
+fn plain_http_origin_form(raw_target: &str) -> Option<(&str, String)> {
+    let rest = raw_target
+        .strip_prefix("http://")
+        .or_else(|| raw_target.strip_prefix("HTTP://"))?;
+    let split = rest.find(['/', '?']).unwrap_or(rest.len());
+    let authority = &rest[..split];
+    if authority.is_empty() {
+        return None;
+    }
+    let suffix = &rest[split..];
+    let origin_form = if suffix.is_empty() {
+        "/".to_string()
+    } else if suffix.starts_with('/') {
+        suffix.to_string()
+    } else {
+        format!("/{suffix}")
+    };
+    Some((authority, origin_form))
+}
+
+fn rewrite_plain_http_request(
+    method: &str,
+    origin_form: &str,
+    version: &str,
+    rest: &[u8],
+) -> Vec<u8> {
+    let mut out =
+        Vec::with_capacity(method.len() + origin_form.len() + version.len() + 4 + rest.len());
+    out.extend_from_slice(method.as_bytes());
+    out.push(b' ');
+    out.extend_from_slice(origin_form.as_bytes());
+    out.push(b' ');
+    out.extend_from_slice(version.as_bytes());
+    out.extend_from_slice(b"\r\n");
+    out.extend_from_slice(rest);
+    out
+}
+
 fn parse_host_port(authority: &str, default_port: u16) -> std::io::Result<(String, u16)> {
     if let Some(rest) = authority.strip_prefix('[') {
         let (host, tail) = rest
@@ -518,5 +566,43 @@ fn to_target_addr(host: &str, port: u16) -> TargetAddr {
         TargetAddr::Ipv6(v6.octets(), port)
     } else {
         TargetAddr::Domain(host.to_string(), port)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_plain_http_absolute_form_targets() {
+        assert_eq!(
+            plain_http_origin_form("http://example.com/a/b?x=1"),
+            Some(("example.com", "/a/b?x=1".to_string()))
+        );
+        assert_eq!(
+            plain_http_origin_form("http://example.com:8080"),
+            Some(("example.com:8080", "/".to_string()))
+        );
+        assert_eq!(
+            plain_http_origin_form("HTTP://example.com?x=1"),
+            Some(("example.com", "/?x=1".to_string()))
+        );
+        assert_eq!(plain_http_origin_form("http:///missing-host"), None);
+        assert_eq!(plain_http_origin_form("/relative"), None);
+        assert_eq!(plain_http_origin_form("https://example.com/"), None);
+    }
+
+    #[test]
+    fn rewrites_first_line_and_preserves_headers_and_body() {
+        let rewritten = rewrite_plain_http_request(
+            "GET",
+            "/a/b?x=1",
+            "HTTP/1.1",
+            b"Host: example.com\r\nProxy-Connection: keep-alive\r\n\r\nbody",
+        );
+        assert_eq!(
+            rewritten,
+            b"GET /a/b?x=1 HTTP/1.1\r\nHost: example.com\r\nProxy-Connection: keep-alive\r\n\r\nbody"
+        );
     }
 }

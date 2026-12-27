@@ -51,16 +51,28 @@ jobs:
         include:
           - os: ubuntu-latest
             slug: linux-x86_64
+            targets: ''
+          - os: ubuntu-latest
+            slug: linux-aarch64
+            targets: aarch64-unknown-linux-gnu
           - os: windows-latest
             slug: windows-x86_64
+            targets: ''
           - os: macos-15
             slug: macos-universal
+            targets: aarch64-apple-darwin,x86_64-apple-darwin
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.os == 'macos-15' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
+          targets: ${{ matrix.targets }}
       - uses: Swatinem/rust-cache@v2
+      - name: Install ARM64 cross linker
+        if: matrix.slug == 'linux-aarch64'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-aarch64-linux-gnu
+          echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc" >> "$GITHUB_ENV"
       - name: Build release archive
         shell: bash
         run: |
@@ -79,6 +91,10 @@ jobs:
               target/aarch64-apple-darwin/release/saturn-client
             chmod +x dist/saturn-server dist/saturn-client
             cp README.md LICENSE dist/
+          elif [ "${{ matrix.slug }}" = "linux-aarch64" ]; then
+            target="aarch64-unknown-linux-gnu"
+            cargo build --locked --release -p saturn-node --bin saturn-server --bin saturn-client --target "${target}"
+            cp "target/${target}/release/saturn-server" "target/${target}/release/saturn-client" README.md LICENSE dist/
           else
             cargo build --locked --release -p saturn-node --bin saturn-server --bin saturn-client
             ext=""

@@ -1,38 +1,61 @@
 # SATURN Architecture
 
-## Current Workspace (`saturn`)
+## Workspace (`saturn` v1.0.0)
 
-All protocol crates and MVP binaries live inside a single Rust Cargo workspace:
+All protocol crates and v1.0 binaries live in one Rust Cargo workspace:
 
 ```text
-┌──────────────────────────────────────────────────────────┐
-│                 saturn (Cargo workspace)               │
-├───────────────────────────┬──────────────────────────────┤
-│      saturn-core        │        saturn-node         │
-│  • Datagram 8B codec      │  • quinn + rustls (ring)     │
-│  • Control stream codec   │  • Deterministic Ed25519 TLS │
-│  • Ed25519 auth + binding │  • Replay-safe auth handler  │
-│  • One-use grants         │  • SOCKS5-over-QUIC proxy    │
-│  • AuthServer state       │  • Egress SSRF ACL           │
-└───────────────────────────┴──────────────┬───────────────┘
-                                           │
-                    ┌──────────────────────┴──────────────────────┐
-                    │                                             │
-            saturn-server                               saturn-client
-     (QUIC/TLS 1.3 exit proxy)                    (local SOCKS5 -> QUIC tunnel)
+┌──────────────────────────────────────────────────────────────────┐
+│                    saturn (Cargo workspace)                      │
+├───────────────────────────────┬──────────────────────────────────┤
+│ saturn-core                   │ saturn-node                      │
+│  • Wire codecs                │  • QUIC/HTTP3 (quinn + rustls)   │
+│  • Ed25519 TLS 1.3 binding    │  • TCP/TLS H2 fallback mux       │
+│  • One-use enrollment grants  │  • HTTP/1.1, H2 & H3 decoys      │
+│  • Device policy & accounting │  • SOCKS5, HTTP CONNECT, UDP     │
+│  • saturn://v1 URI codec      │  • smoltcp TUN (Wintun / tun_fd) │
+│  • TCP/TLS mux frames         │  • Loopback admin API            │
+│  • IPv4/IPv6 CIDR math        │  • saturn-server / saturn-client │
+├───────────────────────────────┴──────────────────────────────────┤
+│ saturn-ffi — C-ABI (saturn_ffi.h) + Android JNI bindings         │
+└──────────────────────────────────────────────────────────────────┘
 ```
 
-## Companion Ecosystem Integration
+## Data and Control Flow
 
-SATURN is designed to become the native transport engine for the wider [Saturn ecosystem](https://saturn-vpn.github.io/):
+```text
+ Saturn client app (Windows / macOS / Android / iOS)
+   │  share link https://<host>/s/<token> or saturn://v1?...
+   ▼
+ saturn-client (CLI or embedded engine via saturn-ffi)
+   │  local SOCKS5 / HTTP CONNECT / TUN
+   ├── UDP:443  QUIC v1 + TLS 1.3 (ALPN h3, saturn/1) ──────┐
+   └── TCP:443  TLS 1.3 + HTTP/2 mux (ALPN h2, http/1.1) ───┤
+                                                             ▼
+                                                   saturn-server
+                                             auth • policy • egress ACL
+                                             SOCKS5/TUN • decoy responder
+                                                             │
+                                                             ▼
+                                                   Internet / upstream SOCKS5
+```
 
-- **[saturn-panel](https://github.com/saturn-vpn/saturn-panel)** — Self-hosted control panel that will manage device enrollments, keys, quotas, and `saturn://` exports.
-- **[saturn-client-shared](https://github.com/saturn-vpn/saturn-client-shared)** — Portable .NET 10 core where the `IVpnBackend` contract isolates transport engines from routing, subscriptions, and ViewModels.
-- **Desktop & mobile heads** — Windows (`WPF`), macOS (`Avalonia`), Android (`VpnService`), and iOS (`NetworkExtension`) will adopt `saturn-client` via local IPC or embedded C ABI once TUN/UDP milestones (M5) ship.
+- **Primary path:** QUIC v1 with TLS 1.3; Stream 0 carries authentication and control messages, additional streams carry proxied flows and datagrams relay UDP/DNS.
+- **Fallback path:** TCP/TLS 1.3 with HTTP/2 framing uses the same endpoint and framed protocol when UDP is blocked.
+- **Active probes:** clients that do not speak SATURN receive HTTP/1.1, HTTP/2, or HTTP/3 decoy responses from the same listening ports.
+- **Admin plane:** a loopback-only HTTP API exposes `/health`, `/stats`, `/clients`, and `/reload`; `SIGHUP` reloads devices on Unix.
+
+## Companion Ecosystem
+
+SATURN v1.0 is the transport engine for the wider [Saturn ecosystem](https://sartun-vpn.github.io/):
+
+- **[saturn-panel](https://github.com/sartun-vpn/saturn-panel)** — Python control panel and the independent compact Go panel (`saturn-server-panel`) that generate `server.toml`, `devices.toml`, and stable `https://<host>/s/<token>` share links.
+- **[saturn-client-shared](https://github.com/sartun-vpn/saturn-client-shared)** — portable .NET 10 core with the `saturn://v1` codec, subscription client, routing rules, engine supervision, and shared ViewModels.
+- **Native clients** — Windows (WPF + Wintun), macOS (Avalonia), Android (`VpnService` + `libsaturn_android.so`), and iOS (`NEPacketTunnelProvider` + `SaturnCore.xcframework`) consume share links and the `saturn-ffi` engine and expose a single Connect action.
 
 ## Why Rust for the Protocol Engine?
 
-- Memory safety for network-facing wire parsers and state machines
-- Mature QUIC v1 (`quinn`) and TLS 1.3 (`rustls` + `ring`) with zero custom cryptography
-- Static cross-compilation for Linux, Windows, macOS (universal), Android, and iOS
-- Seamless fuzzing via `cargo-fuzz`
+- Memory safety for network-facing wire parsers and state machines.
+- Mature QUIC v1 (`quinn`) and TLS 1.3 (`rustls` + `ring`) with no custom cryptography.
+- Native builds for Linux, Windows, macOS, Android, and iOS, plus a C-ABI for client embedding.
+- Straightforward fuzzing and property-testing of codecs through Cargo.

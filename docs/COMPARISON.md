@@ -7,7 +7,7 @@
 | Shadowsocks / VMess | flexible framing, practical censorship circumvention | low-overhead datagram framing, obfuscation profile |
 | VLESS / Trojan / Xray | TLS camouflage, routing/fallback, multiplexing | TLS 1.3 camouflage, fallback-to-decoy behavior, per-stream routing |
 | Hysteria / TUIC | UDP/QUIC transport with congestion control | QUIC datagram transport, aggressive delivery for lossy networks |
-| Tailscale / Nebula | easy device auth, identity-based networking | per-device keys, short-lived session tickets, zero-config QR bootstrap |
+| Tailscale / Nebula | easy device auth, identity-based networking | per-device keys, short-lived sessions, simple share-link onboarding |
 
 What we deliberately **do not** invent: the cryptographic handshake, AEAD, key exchange or TLS
 layer. SATURN reuses standardized primitives so the security review surface stays small.
