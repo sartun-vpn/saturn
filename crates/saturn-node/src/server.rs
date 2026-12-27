@@ -291,19 +291,19 @@ pub async fn start_saturn_server(
                         return;
                     };
 
-                    // Read first 8 bytes: Saturn clients send TCP_AUTH_PREFACE; probers send HTTP!
+                    // Read the first 8 bytes: Saturn clients send TCP_AUTH_PREFACE; probers send HTTP.
+                    // A single TLS read may return a short fragment on some platforms, so use read_exact.
                     let mut preface = [0u8; 8];
-                    let Ok(Ok(n)) =
-                        tokio::time::timeout(DEFAULT_HANDSHAKE_TIMEOUT, tls.read(&mut preface))
-                            .await
+                    let Ok(Ok(_)) = tokio::time::timeout(
+                        DEFAULT_HANDSHAKE_TIMEOUT,
+                        tls.read_exact(&mut preface),
+                    )
+                    .await
                     else {
                         return;
                     };
-                    if n == 0 {
-                        return;
-                    }
-                    if n < 8 || preface != TCP_AUTH_PREFACE {
-                        serve_decoy_tcp(tls, &preface[..n], &decoy).await;
+                    if preface != TCP_AUTH_PREFACE {
+                        serve_decoy_tcp(tls, &preface, &decoy).await;
                         return;
                     }
 
