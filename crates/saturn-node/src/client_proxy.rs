@@ -131,7 +131,8 @@ async fn handle_socks5(
             }
             let (mut tsend, mut trecv) = match pool.open_bi().await {
                 Ok(pair) => pair,
-                Err(_) => {
+                Err(err) => {
+                    events::emit_log("warn", &format!("SOCKS5 connect failed: {err}"));
                     let _ = send_socks_reply(
                         &mut client,
                         REP_GENERAL_FAILURE,
@@ -158,6 +159,10 @@ async fn handle_socks5(
                 _ => REP_GENERAL_FAILURE,
             };
             if status != REP_SUCCEEDED {
+                events::emit_log(
+                    "warn",
+                    &format!("SOCKS5 relay rejected TCP target with status {status:#04x}"),
+                );
                 let _ = send_socks_reply(&mut client, status, SocketAddr::from(([0, 0, 0, 0], 0)))
                     .await;
                 return Ok(());
