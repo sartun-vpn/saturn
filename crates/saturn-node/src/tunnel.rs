@@ -767,8 +767,7 @@ async fn create_tcp_stream(
         Ok(()) => {}
         Err(e)
             if e.kind() == io::ErrorKind::WouldBlock
-                || e.raw_os_error() == Some(115)
-                || e.raw_os_error() == Some(10035) => {}
+                || matches!(e.raw_os_error(), Some(36 | 115 | 10035)) => {}
         Err(e) => return Err(e),
     }
     let std_stream: std::net::TcpStream = sock.into();
