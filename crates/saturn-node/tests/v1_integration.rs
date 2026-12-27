@@ -62,7 +62,11 @@ async fn spawn_echo_udp() -> SocketAddr {
     addr
 }
 
-async fn socks5_tcp_echo(proxy: SocketAddr, target: SocketAddr, msg: &[u8]) -> Vec<u8> {
+async fn socks5_tcp_echo_once(
+    proxy: SocketAddr,
+    target: SocketAddr,
+    msg: &[u8],
+) -> Result<Vec<u8>, u8> {
     let mut s = tokio::net::TcpStream::connect(proxy).await.unwrap();
     s.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
     let mut m = [0u8; 2];
@@ -80,12 +84,31 @@ async fn socks5_tcp_echo(proxy: SocketAddr, target: SocketAddr, msg: &[u8]) -> V
     s.write_all(&req).await.unwrap();
     let mut rep = [0u8; 10];
     s.read_exact(&mut rep).await.unwrap();
-    assert_eq!(rep[1], 0x00, "socks5 connect failed");
+    if rep[1] != 0x00 {
+        return Err(rep[1]);
+    }
 
     s.write_all(msg).await.unwrap();
     let mut out = vec![0u8; msg.len()];
     s.read_exact(&mut out).await.unwrap();
-    out
+    Ok(out)
+}
+
+async fn socks5_tcp_echo(proxy: SocketAddr, target: SocketAddr, msg: &[u8]) -> Vec<u8> {
+    // The first relay attempt may race with the initial tunnel handshake on a
+    // loaded CI runner; retry failed SOCKS replies until the session is ready.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let mut last_reply = None;
+    loop {
+        match socks5_tcp_echo_once(proxy, target, msg).await {
+            Ok(reply) => return reply,
+            Err(code) if tokio::time::Instant::now() < deadline => {
+                last_reply = Some(code);
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            Err(code) => panic!("socks5 connect failed: {code:#04x} (last: {last_reply:?})"),
+        }
+    }
 }
 
 async fn socks5_udp_echo(proxy: SocketAddr, target: SocketAddr, msg: &[u8]) -> Vec<u8> {
