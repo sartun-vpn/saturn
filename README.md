@@ -8,7 +8,7 @@ SATURN is an independent, high-speed, censorship-resistant VPN transport protoco
 - **Client proxy surface:** SOCKS5 (TCP + UDP ASSOCIATE) and HTTP CONNECT, upstream SOCKS5 forwarding, and a user-space `smoltcp` TUN stack (Wintun on Windows, `tun_fd` on Unix).
 - **Control plane:** loopback HTTP admin API (`/health`, `/stats`, `/clients`, `/reload`) and the canonical `saturn://v1` share URI.
 
-Full documentation is at **[https://sartun-vpn.github.io/](https://sartun-vpn.github.io/)** and in [`docs/`](docs/SPEC.md).
+Full documentation is at **[https://saturn-vpn.github.io/](https://saturn-vpn.github.io/)** and in [`docs/`](docs/SPEC.md).
 
 ## Workspace crates
 
@@ -29,7 +29,7 @@ cargo test --workspace --locked
 cargo build --release --workspace
 ```
 
-Release archives are published on the [saturn Releases page](https://github.com/sartun-vpn/saturn/releases) as `saturn-<slug>-<tag>.tar.gz` (slugs: `linux-x86_64`, `linux-aarch64`, `windows-x86_64`, `macos-universal`) together with `SHA256SUMS.txt`. The `linux-aarch64` archive is cross-compiled for ARM64 Linux. Verify the checksum before running a downloaded binary.
+Release archives are published on the [saturn Releases page](https://github.com/saturn-vpn/saturn/releases) as `saturn-<slug>-<tag>.tar.gz` (slugs: `linux-x86_64`, `linux-aarch64`, `windows-x86_64`, `macos-universal`) together with `SHA256SUMS.txt`. The `linux-aarch64` archive is cross-compiled for ARM64 Linux. Verify the checksum before running a downloaded binary.
 
 ## CLI quick start
 
@@ -143,7 +143,7 @@ Canonical form: `saturn://v1?<query>#<name>` (`saturn://?<query>#<name>` is also
 | `sub` | HTTPS subscription URL; a link with `sub` may omit `addr` |
 | `#name` (or `name=`) | Display name, URL-encoded |
 
-Ecosystem panels use a stable HTTPS share link `https://<host>/s/<token>`. Opening it in a browser shows an invitation page, while a Saturn client sending `Accept: application/json` receives a JSON subscription (v1). The client turns that into a profile and refreshes it in place, so changing the server address, keys, or certificate does not require re-issuing the link. See the [documentation](https://sartun-vpn.github.io/guide/getting-started) for the end-to-end flow.
+Ecosystem panels use a stable HTTPS share link `https://<host>/s/<token>`. Opening it in a browser shows an invitation page, while a Saturn client sending `Accept: application/json` receives a JSON subscription (v1). The client turns that into a profile and refreshes it in place, so changing the server address, keys, or certificate does not require re-issuing the link. See the [documentation](https://saturn-vpn.github.io/guide/getting-started) for the end-to-end flow.
 
 ## Admin API
 

@@ -47,10 +47,10 @@ All protocol crates and v1.0 binaries live in one Rust Cargo workspace:
 
 ## Companion Ecosystem
 
-SATURN v1.0 is the transport engine for the wider [Saturn ecosystem](https://sartun-vpn.github.io/):
+SATURN v1.0 is the transport engine for the wider [Saturn ecosystem](https://saturn-vpn.github.io/):
 
-- **[saturn-panel](https://github.com/sartun-vpn/saturn-panel)** — Python control panel and the independent compact Go panel (`saturn-server-panel`) that generate `server.toml`, `devices.toml`, and stable `https://<host>/s/<token>` share links.
-- **[saturn-client-shared](https://github.com/sartun-vpn/saturn-client-shared)** — portable .NET 10 core with the `saturn://v1` codec, subscription client, routing rules, engine supervision, and shared ViewModels.
+- **[saturn-panel](https://github.com/saturn-vpn/saturn-panel)** — Python control panel and the independent compact Go panel (`saturn-server-panel`) that generate `server.toml`, `devices.toml`, and stable `https://<host>/s/<token>` share links.
+- **[saturn-client-shared](https://github.com/saturn-vpn/saturn-client-shared)** — portable .NET 10 core with the `saturn://v1` codec, subscription client, routing rules, engine supervision, and shared ViewModels.
 - **Native clients** — Windows (WPF + Wintun), macOS (Avalonia), Android (`VpnService` + `libsaturn_android.so`), and iOS (`NEPacketTunnelProvider` + `SaturnCore.xcframework`) consume share links and the `saturn-ffi` engine and expose a single Connect action.
 
 ## Why Rust for the Protocol Engine?
