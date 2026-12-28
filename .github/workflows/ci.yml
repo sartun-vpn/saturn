@@ -23,7 +23,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-15]
+        os: [ubuntu-latest, windows-latest, macos-15-intel]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -58,7 +58,7 @@ jobs:
           - os: windows-latest
             slug: windows-x86_64
             targets: ''
-          - os: macos-15
+          - os: macos-15-intel
             slug: macos-universal
             targets: aarch64-apple-darwin,x86_64-apple-darwin
     steps:
@@ -80,7 +80,7 @@ jobs:
           tag="${GITHUB_REF_NAME}"
           archive="saturn-${{ matrix.slug }}-${tag}.tar.gz"
           mkdir -p dist
-          if [ "${{ matrix.os }}" = "macos-15" ]; then
+          if [ "${{ matrix.os }}" = "macos-15-intel" ]; then
             cargo build --locked --release -p saturn-node --bin saturn-server --bin saturn-client --target x86_64-apple-darwin
             cargo build --locked --release -p saturn-node --bin saturn-server --bin saturn-client --target aarch64-apple-darwin
             lipo -create -output dist/saturn-server \
