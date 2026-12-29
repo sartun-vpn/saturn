@@ -1,4 +1,4 @@
-# SATURN v1.0.0
+# SATURN v1.0.1
 
 SATURN is an independent, high-speed, censorship-resistant VPN transport protocol and node implementation written in Rust.
 

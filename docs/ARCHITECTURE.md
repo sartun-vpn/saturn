@@ -1,6 +1,6 @@
 # SATURN Architecture
 
-## Workspace (`saturn` v1.0.0)
+## Workspace (`saturn` v1.0.1)
 
 All protocol crates and v1.0 binaries live in one Rust Cargo workspace:
 

@@ -1,6 +1,6 @@
 # SATURN Roadmap
 
-All milestones through the current **v1.0.0** release are complete. New work is tracked in the repository issue tracker rather than as pre-committed versions.
+All milestones through the current **v1.0.1** release are complete. New work is tracked in the repository issue tracker rather than as pre-committed versions.
 
 | Milestone | Deliverable | Status |
 | --- | --- | --- |
