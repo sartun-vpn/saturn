@@ -1,10 +1,11 @@
 //! Android JNI exports matching `org.saturn.core.SaturnClient`.
 
+use std::collections::HashMap;
 use std::ffi::{CStr, CString};
 use std::os::raw::c_void;
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
-use jni::objects::{GlobalRef, JClass, JObject, JObjectArray, JString, JValue};
+use jni::objects::{GlobalRef, JClass, JObject, JString, JValue};
 use jni::sys::{jboolean, jint, jlong, jlongArray, jstring};
 use jni::{JNIEnv, JavaVM};
 
@@ -19,7 +20,11 @@ struct JniCtx {
     listener: GlobalRef,
 }
 
-static ACTIVE_CTX: Mutex<Option<usize>> = Mutex::new(None);
+static JNI_CTXS: OnceLock<Mutex<HashMap<usize, usize>>> = OnceLock::new();
+
+fn ctx_map() -> &'static Mutex<HashMap<usize, usize>> {
+    JNI_CTXS.get_or_init(|| Mutex::new(HashMap::new()))
+}
 
 extern "C" fn jni_on_state(ctx: *mut c_void, state: i32, detail: *const std::os::raw::c_char) {
     if ctx.is_null() {
@@ -93,7 +98,10 @@ pub extern "system" fn Java_org_saturn_core_SaturnClient_createNative(
         unsafe { drop(Box::from_raw(ctx_ptr)) };
         return 0;
     }
-    *ACTIVE_CTX.lock().unwrap() = Some(ctx_ptr as usize);
+    ctx_map()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(handle as usize, ctx_ptr as usize);
     handle as jlong
 }
 
@@ -147,7 +155,9 @@ pub extern "system" fn Java_org_saturn_core_SaturnClient_getStatsNative(
     if handle != 0 {
         saturn_client_get_stats(handle as *mut SaturnHandle, &mut stats);
     }
-    let arr = env.new_long_array(6).unwrap();
+    let Ok(arr) = env.new_long_array(6) else {
+        return std::ptr::null_mut();
+    };
     let vals = [
         stats.bytes_up as i64,
         stats.bytes_down as i64,
@@ -167,8 +177,13 @@ pub extern "system" fn Java_org_saturn_core_SaturnClient_destroyNative(
     handle: jlong,
 ) {
     if handle != 0 {
+        // Destroy handle and shut down Tokio runtime first so no callback thread still holds JniCtx.
         saturn_client_destroy(handle as *mut SaturnHandle);
-        if let Some(ctx_addr) = ACTIVE_CTX.lock().unwrap().take() {
+        if let Some(ctx_addr) = ctx_map()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&(handle as usize))
+        {
             unsafe { drop(Box::from_raw(ctx_addr as *mut JniCtx)) };
         }
     }
@@ -189,17 +204,19 @@ pub extern "system" fn Java_org_saturn_core_SaturnClient_excludeCidrJson(
         .get_string(&excluded_json)
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|_| "[]".into());
-    let c_inc = CString::new(inc).unwrap();
-    let c_exc = CString::new(exc).unwrap();
-    let out = saturn_exclude_cidrs_json(c_inc.as_ptr(), c_exc.as_ptr());
-    let s = if out.is_null() {
-        "[]".to_string()
-    } else {
-        let val = unsafe { CStr::from_ptr(out).to_str().unwrap_or("[]").to_owned() };
-        unsafe { saturn_free_string(out) };
-        val
+    let s = match (CString::new(inc), CString::new(exc)) {
+        (Ok(c_inc), Ok(c_exc)) => {
+            let out = saturn_exclude_cidrs_json(c_inc.as_ptr(), c_exc.as_ptr());
+            if out.is_null() {
+                "[]".to_string()
+            } else {
+                let val = unsafe { CStr::from_ptr(out).to_str().unwrap_or("[]").to_owned() };
+                unsafe { saturn_free_string(out) };
+                val
+            }
+        }
+        _ => "[]".to_string(),
     };
-    let _ = JObjectArray::default();
     env.new_string(s)
         .map(|js| js.into_raw())
         .unwrap_or(std::ptr::null_mut())

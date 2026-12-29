@@ -2,7 +2,7 @@
 //! `SessionPool` with fresh DNS resolution, random padding, jittered keepalives, and live RTT.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -11,7 +11,7 @@ use quinn::{Connection, Endpoint, RecvStream as QuinnRecv, SendStream as QuinnSe
 use rand_core::RngCore;
 use rustls::pki_types::ServerName;
 use saturn_core::auth::{sign_auth, verifying_key_bytes};
-use saturn_core::control::{AuthOk, AuthRequest, ControlMessage, MAX_CONTROL_FRAME};
+use saturn_core::control::{AuthOk, AuthRequest, ControlMessage, MAX_CONTROL_FRAME, MAX_PAD_LEN};
 use saturn_core::uri::TransportMode;
 use saturn_core::{
     ALPN_H2, ALPN_H3, ALPN_HTTP11, ALPN_SATURN, PROTOCOL_VERSION, TCP_AUTH_PREFACE,
@@ -167,15 +167,29 @@ fn to_io<E: std::fmt::Display>(err: E) -> io::Error {
 #[derive(Clone)]
 pub enum TunnelSession {
     Quic {
+        id: u64,
         conn: Connection,
         rtt_ms: Arc<AtomicU64>,
     },
     Tcp {
+        id: u64,
         mux: MuxConnection,
     },
 }
 
+static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
+
+fn next_session_id() -> u64 {
+    NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed)
+}
+
 impl TunnelSession {
+    pub fn id(&self) -> u64 {
+        match self {
+            Self::Quic { id, .. } | Self::Tcp { id, .. } => *id,
+        }
+    }
+
     pub fn transport_kind(&self) -> &'static str {
         match self {
             Self::Quic { .. } => "quic",
@@ -183,16 +197,23 @@ impl TunnelSession {
         }
     }
 
+    pub fn transport_code(&self) -> u8 {
+        match self {
+            Self::Quic { .. } => 1,
+            Self::Tcp { .. } => 2,
+        }
+    }
+
     pub fn is_closed(&self) -> bool {
         match self {
             Self::Quic { conn, .. } => conn.close_reason().is_some(),
-            Self::Tcp { mux } => mux.is_closed(),
+            Self::Tcp { mux, .. } => mux.is_closed(),
         }
     }
 
     pub fn rtt_ms(&self) -> Option<u64> {
         match self {
-            Self::Quic { conn, rtt_ms } => {
+            Self::Quic { conn, rtt_ms, .. } => {
                 let stored = rtt_ms.load(Ordering::Relaxed);
                 if stored > 0 {
                     Some(stored)
@@ -200,7 +221,7 @@ impl TunnelSession {
                     Some(conn.rtt().as_millis() as u64)
                 }
             }
-            Self::Tcp { mux } => mux.rtt_ms(),
+            Self::Tcp { mux, .. } => mux.rtt_ms(),
         }
     }
 
@@ -210,7 +231,7 @@ impl TunnelSession {
                 let (s, r) = conn.open_bi().await.map_err(to_io)?;
                 Ok((TunnelSend::Quic(s), TunnelRecv::Quic(r)))
             }
-            Self::Tcp { mux } => {
+            Self::Tcp { mux, .. } => {
                 let (s, r) = mux.open_bi().await?;
                 Ok((TunnelSend::Tcp(s), TunnelRecv::Tcp(r)))
             }
@@ -220,7 +241,7 @@ impl TunnelSession {
     pub async fn send_datagram(&self, data: Vec<u8>) -> io::Result<()> {
         match self {
             Self::Quic { conn, .. } => conn.send_datagram(data.into()).map_err(to_io),
-            Self::Tcp { mux } => mux.send_datagram(data).await,
+            Self::Tcp { mux, .. } => mux.send_datagram(data).await,
         }
     }
 
@@ -231,14 +252,14 @@ impl TunnelSession {
                 .await
                 .map(|b| b.to_vec())
                 .map_err(to_io),
-            Self::Tcp { mux } => mux.recv_datagram().await,
+            Self::Tcp { mux, .. } => mux.recv_datagram().await,
         }
     }
 
     pub fn close(&self) {
         match self {
             Self::Quic { conn, .. } => conn.close(0u32.into(), b"bye"),
-            Self::Tcp { mux } => mux.close(),
+            Self::Tcp { mux, .. } => mux.close(),
         }
     }
 }
@@ -266,6 +287,7 @@ pub struct SessionPool {
     connect_lock: Mutex<()>,
     quic_endpoint: Mutex<Option<Endpoint>>,
     closed: AtomicBool,
+    current_transport_code: AtomicU8,
     pub bytes_up: AtomicU64,
     pub bytes_down: AtomicU64,
     pub active_streams: AtomicU64,
@@ -281,12 +303,22 @@ impl SessionPool {
             connect_lock: Mutex::new(()),
             quic_endpoint: Mutex::new(None),
             closed: AtomicBool::new(false),
+            current_transport_code: AtomicU8::new(0),
             bytes_up: AtomicU64::new(0),
             bytes_down: AtomicU64::new(0),
             active_streams: AtomicU64::new(0),
             rtt_ms: AtomicU64::new(0),
             grant_consumed: AtomicBool::new(false),
         })
+    }
+
+    pub fn current_transport_atomic(&self) -> u8 {
+        self.current_transport_code.load(Ordering::Relaxed)
+    }
+
+    pub fn mark_closed(&self) {
+        self.closed.store(true, Ordering::Relaxed);
+        self.current_transport_code.store(0, Ordering::Relaxed);
     }
 
     pub async fn current_transport(&self) -> Option<&'static str> {
@@ -316,30 +348,50 @@ impl SessionPool {
         events::emit_state("connecting", None, None);
         let session = self.connect_once().await?;
         let kind = session.transport_kind();
+        let code = session.transport_code();
         if let Some(rtt) = session.rtt_ms() {
             self.rtt_ms.store(rtt, Ordering::Relaxed);
         }
         *self.current.lock().await = Some(session.clone());
+        self.current_transport_code.store(code, Ordering::Relaxed);
         events::emit_state("connected", Some(kind), None);
         Ok(session)
     }
 
+    /// Force-close any existing session and establish a fresh connection (e.g., on network change).
+    pub async fn reconnect(self: &Arc<Self>) -> Result<TunnelSession, io::Error> {
+        if self.closed.load(Ordering::Relaxed) {
+            return Err(io::Error::new(io::ErrorKind::NotConnected, "pool closed"));
+        }
+        {
+            let _guard = self.connect_lock.lock().await;
+            if let Some(old) = self.current.lock().await.take() {
+                old.close();
+            }
+            self.current_transport_code.store(0, Ordering::Relaxed);
+            if let Some(ep) = self.quic_endpoint.lock().await.take() {
+                ep.close(0u32.into(), b"reconnect");
+            }
+        }
+        self.get_or_connect().await
+    }
+
     pub async fn open_bi(self: &Arc<Self>) -> Result<(TunnelSend, TunnelRecv), io::Error> {
         let mut last_err = None;
-        for attempt in 0..2 {
+        for _attempt in 0..2 {
             let session = self.get_or_connect().await?;
             match session.open_bi().await {
                 Ok(pair) => return Ok(pair),
                 Err(err) => {
+                    let is_dead = session.is_closed() || err.kind() == io::ErrorKind::BrokenPipe;
                     last_err = Some(err);
-                    // Clear dead session and retry once cleanly.
+                    // Only evict the exact failing/closed session so concurrent reconnects aren't disrupted.
                     let mut cur = self.current.lock().await;
-                    if attempt == 0
-                        || cur.as_ref().is_some_and(|s| {
-                            s.transport_kind() == session.transport_kind() && s.is_closed()
-                        })
-                    {
-                        *cur = None;
+                    if is_dead && cur.as_ref().is_some_and(|s| s.id() == session.id()) {
+                        if let Some(old) = cur.take() {
+                            old.close();
+                        }
+                        self.current_transport_code.store(0, Ordering::Relaxed);
                     }
                     drop(cur);
                     events::emit_state("reconnecting", None, None);
@@ -351,7 +403,7 @@ impl SessionPool {
     }
 
     pub async fn close(&self) {
-        self.closed.store(true, Ordering::Relaxed);
+        self.mark_closed();
         if let Some(s) = self.current.lock().await.take() {
             s.close();
         }
@@ -454,10 +506,14 @@ impl SessionPool {
         )
         .map_err(to_io)?;
         endpoint.set_default_client_config(quic_cfg);
+        let mut ep_guard = EndpointGuard(Some(endpoint));
 
         let conn = tokio::time::timeout(
             DEFAULT_HANDSHAKE_TIMEOUT,
-            endpoint
+            ep_guard
+                .0
+                .as_ref()
+                .unwrap()
                 .connect(server_addr, &self.cfg.sni)
                 .map_err(to_io)?,
         )
@@ -534,11 +590,14 @@ impl SessionPool {
         });
 
         // Retain the latest QUIC endpoint so close() shuts it down cleanly.
-        if let Some(old) = self.quic_endpoint.lock().await.replace(endpoint) {
-            old.close(0u32.into(), b"replaced");
+        if let Some(endpoint) = ep_guard.0.take() {
+            if let Some(old) = self.quic_endpoint.lock().await.replace(endpoint) {
+                old.close(0u32.into(), b"replaced");
+            }
         }
 
         Ok(TunnelSession::Quic {
+            id: next_session_id(),
             conn,
             rtt_ms: rtt_cell,
         })
@@ -593,6 +652,7 @@ impl SessionPool {
 
         self.handle_auth_reply(&resp_frame)?;
         let mux = MuxConnection::new(tls, true);
+        mux.set_idle_timeout(self.cfg.idle_timeout);
 
         // Spawn jittered keepalive ping loop for RTT measurement & dead-path detection.
         let ping_mux = mux.clone();
@@ -607,6 +667,7 @@ impl SessionPool {
                     break;
                 }
                 if ping_mux.send_ping().await.is_err() {
+                    ping_mux.close();
                     break;
                 }
                 if let Some(rtt) = ping_mux.rtt_ms() {
@@ -615,7 +676,10 @@ impl SessionPool {
             }
         });
 
-        Ok(TunnelSession::Tcp { mux })
+        Ok(TunnelSession::Tcp {
+            id: next_session_id(),
+            mux,
+        })
     }
 
     fn build_auth_frame(&self, binding: &[u8; 32]) -> Result<Vec<u8>, io::Error> {
@@ -682,19 +746,41 @@ pub(crate) fn rand_u64() -> u64 {
     u64::from_ne_bytes(b)
 }
 
+struct EndpointGuard(Option<Endpoint>);
+
+impl Drop for EndpointGuard {
+    fn drop(&mut self) {
+        if let Some(ep) = self.0.take() {
+            ep.close(0u32.into(), b"cancelled");
+        }
+    }
+}
+
 pub async fn read_control_frame_async<R: AsyncRead + Unpin>(recv: &mut R) -> Option<Vec<u8>> {
+    const MAX_CONSECUTIVE_PADS: usize = 8;
+    let mut pad_count = 0usize;
     loop {
         let mut prefix = [0u8; 5];
         recv.read_exact(&mut prefix).await.ok()?;
+        let kind = prefix[0];
         let len = u32::from_be_bytes([prefix[1], prefix[2], prefix[3], prefix[4]]) as usize;
+        if kind == 0x03 {
+            if len > MAX_PAD_LEN || pad_count >= MAX_CONSECUTIVE_PADS {
+                return None;
+            }
+            pad_count += 1;
+            let mut pad = vec![0u8; len];
+            if len > 0 {
+                recv.read_exact(&mut pad).await.ok()?;
+            }
+            continue;
+        }
         if len > MAX_CONTROL_FRAME {
             return None;
         }
         let mut payload = vec![0u8; len];
-        recv.read_exact(&mut payload).await.ok()?;
-        // Skip transparent Pad frames (kind == 0x03).
-        if prefix[0] == 0x03 {
-            continue;
+        if len > 0 {
+            recv.read_exact(&mut payload).await.ok()?;
         }
         let mut frame = Vec::with_capacity(5 + len);
         frame.extend_from_slice(&prefix);

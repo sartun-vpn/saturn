@@ -8,10 +8,11 @@
 
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use saturn_core::session::AuthServer;
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Mutex;
@@ -80,13 +81,55 @@ pub async fn spawn_admin_api(
     Ok((local_addr, task))
 }
 
+fn constant_time_bearer_eq(provided: &str, expected: &str) -> bool {
+    let mut h1 = Sha256::new();
+    h1.update(provided.as_bytes());
+    let d1 = h1.finalize();
+
+    let mut h2 = Sha256::new();
+    h2.update(expected.as_bytes());
+    let d2 = h2.finalize();
+
+    let mut diff = 0u8;
+    for (a, b) in d1.iter().zip(d2.iter()) {
+        diff |= a ^ b;
+    }
+    diff == 0 && provided.len() == expected.len()
+}
+
 async fn handle_http(mut stream: TcpStream, state: AdminApiState) -> std::io::Result<()> {
-    let mut buf = vec![0u8; 8192];
-    let n = stream.read(&mut buf).await?;
-    if n == 0 {
+    const MAX_HEADER_BYTES: usize = 16 * 1024;
+    let mut buf = Vec::with_capacity(2048);
+    let mut tmp = [0u8; 2048];
+    let read_res = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let n = stream.read(&mut tmp).await?;
+            if n == 0 {
+                break;
+            }
+            let take = n.min(MAX_HEADER_BYTES.saturating_sub(buf.len()));
+            buf.extend_from_slice(&tmp[..take]);
+            if buf.windows(4).any(|w| w == b"\r\n\r\n") || buf.len() >= MAX_HEADER_BYTES {
+                break;
+            }
+        }
+        Ok::<(), std::io::Error>(())
+    })
+    .await;
+
+    let Ok(Ok(())) = read_res else {
+        return Ok(());
+    };
+    if buf.is_empty() {
         return Ok(());
     }
-    let req = String::from_utf8_lossy(&buf[..n]);
+    let Some(hdr_end) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
+        if buf.len() >= MAX_HEADER_BYTES {
+            return write_json(&mut stream, 431, r#"{"error":"request headers too large"}"#).await;
+        }
+        return write_json(&mut stream, 400, r#"{"error":"bad request"}"#).await;
+    };
+    let req = String::from_utf8_lossy(&buf[..hdr_end]);
     let mut lines = req.split("\r\n");
     let Some(request_line) = lines.next() else {
         return Ok(());
@@ -103,7 +146,8 @@ async fn handle_http(mut stream: TcpStream, state: AdminApiState) -> std::io::Re
             let expected = format!("Bearer {token}");
             let authorized = lines.any(|l| {
                 l.split_once(':').is_some_and(|(k, v)| {
-                    k.eq_ignore_ascii_case("authorization") && v.trim() == expected
+                    k.eq_ignore_ascii_case("authorization")
+                        && constant_time_bearer_eq(v.trim(), &expected)
                 })
             });
             if !authorized {
@@ -193,6 +237,7 @@ async fn write_json(stream: &mut TcpStream, status: u16, body: &str) -> std::io:
         400 => "Bad Request",
         401 => "Unauthorized",
         404 => "Not Found",
+        431 => "Request Header Fields Too Large",
         500 => "Internal Server Error",
         501 => "Not Implemented",
         _ => "OK",
@@ -204,4 +249,65 @@ async fn write_json(stream: &mut TcpStream, status: u16, body: &str) -> std::io:
     stream.write_all(resp.as_bytes()).await?;
     stream.flush().await?;
     stream.shutdown().await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use saturn_core::auth::generate_signing_key;
+
+    fn test_state(token: Option<&str>) -> AdminApiState {
+        let key = generate_signing_key();
+        AdminApiState {
+            auth: Arc::new(Mutex::new(AuthServer::new(&key, 60_000))),
+            auth_token: token.map(str::to_owned),
+            started_at: Instant::now(),
+            transports: vec!["quic".into(), "tcp".into()],
+            reload: Some(Arc::new(|| Ok("reloaded 2".into()))),
+        }
+    }
+
+    #[tokio::test]
+    async fn handles_fragmented_auth_headers_and_token_enforcement() {
+        let (addr, task) = spawn_admin_api(
+            "127.0.0.1:0".parse().unwrap(),
+            test_state(Some("secret-token")),
+        )
+        .await
+        .unwrap();
+
+        // /health is always unauthenticated
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        s.write_all(b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            .await
+            .unwrap();
+        let mut resp = String::new();
+        s.read_to_string(&mut resp).await.unwrap();
+        assert!(resp.starts_with("HTTP/1.1 200 OK"));
+
+        // Fragmented /stats with valid Bearer token across multiple writes
+        let mut s2 = TcpStream::connect(addr).await.unwrap();
+        s2.write_all(b"GET /stats HTTP/1.1\r\nHost: 127.0.0.1\r\n")
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        s2.write_all(b"Authorization: Bearer secret-token\r\n\r\n")
+            .await
+            .unwrap();
+        let mut resp2 = String::new();
+        s2.read_to_string(&mut resp2).await.unwrap();
+        assert!(resp2.starts_with("HTTP/1.1 200 OK"), "resp2={resp2}");
+        assert!(resp2.contains("total_sessions"));
+
+        // Bad token -> 401
+        let mut s3 = TcpStream::connect(addr).await.unwrap();
+        s3.write_all(b"POST /reload HTTP/1.1\r\nAuthorization: Bearer wrong\r\n\r\n")
+            .await
+            .unwrap();
+        let mut resp3 = String::new();
+        s3.read_to_string(&mut resp3).await.unwrap();
+        assert!(resp3.starts_with("HTTP/1.1 401 Unauthorized"));
+
+        task.abort();
+    }
 }

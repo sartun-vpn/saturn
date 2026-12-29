@@ -36,6 +36,16 @@ jobs:
       - name: Clippy
         if: matrix.os == 'ubuntu-latest'
         run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Check Android FFI target
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          rustup target add aarch64-linux-android
+          cargo check -p saturn-ffi --target aarch64-linux-android --locked
+      - name: Check iOS FFI target
+        if: matrix.os == 'macos-15-intel'
+        run: |
+          rustup target add aarch64-apple-ios
+          cargo check -p saturn-ffi --target aarch64-apple-ios --locked
       - name: cargo test
         run: cargo test --workspace --locked
 

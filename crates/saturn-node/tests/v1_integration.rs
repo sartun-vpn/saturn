@@ -148,13 +148,23 @@ async fn socks5_udp_echo(proxy: SocketAddr, target: SocketAddr, msg: &[u8]) -> V
     rbuf[10..n].to_vec()
 }
 
-async fn http_get(addr: SocketAddr, path: &str) -> String {
+async fn http_req(addr: SocketAddr, method: &str, path: &str, token: Option<&str>) -> String {
     let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
-    let req = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+    let auth_hdr = match token {
+        Some(t) => format!("Authorization: Bearer {t}\r\n"),
+        None => String::new(),
+    };
+    let req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n{auth_hdr}Connection: close\r\n\r\n"
+    );
     s.write_all(req.as_bytes()).await.unwrap();
     let mut resp = String::new();
     s.read_to_string(&mut resp).await.unwrap();
     resp
+}
+
+async fn http_get(addr: SocketAddr, path: &str) -> String {
+    http_req(addr, "GET", path, None).await
 }
 
 #[tokio::test]
@@ -219,8 +229,374 @@ async fn quic_h3_tcp_udp_and_admin_api_work() {
     assert!(clients.contains(r#""name":"alice""#), "clients={clients}");
     assert!(clients.contains(r#""sessions":1"#), "clients={clients}");
 
+    let stats = http_get(admin_addr, "/stats").await;
+    assert!(stats.contains(r#""total_sessions":1"#), "stats={stats}");
+    assert!(stats.contains(r#""devices":1"#), "stats={stats}");
+
     socks.task.abort();
     pool.close().await;
+    srv.shutdown().await;
+}
+
+#[tokio::test]
+async fn admin_reload_updates_devices_and_enforces_auth_token() {
+    let tcp_target = spawn_echo_tcp().await;
+    let server_key = generate_signing_key();
+    let dev1 = generate_signing_key();
+    let dev2 = generate_signing_key();
+    let dev2_pub = verifying_key_bytes(&dev2);
+    let identity = TlsIdentity::from_signing_key(&server_key, "localhost").unwrap();
+    let pin = identity.leaf_sha256;
+
+    let mut cfg = ServerConfig {
+        listen_udp: "127.0.0.1:0".into(),
+        stealth: false,
+        ..Default::default()
+    };
+    cfg.egress.allow_private = true;
+    cfg.metrics.listen = Some("127.0.0.1:0".into());
+    cfg.metrics.auth_token = Some("adm-secret-123".into());
+
+    let auth_slot: Arc<
+        std::sync::Mutex<Option<Arc<tokio::sync::Mutex<saturn_core::session::AuthServer>>>>,
+    > = Arc::new(std::sync::Mutex::new(None));
+    let reload_slot = auth_slot.clone();
+    let reload_cb: saturn_node::admin_api::ReloadCallback = Arc::new(move || {
+        let arc = reload_slot.lock().unwrap().clone().unwrap();
+        let mut a = arc.blocking_lock();
+        a.sync_devices(vec![(
+            dev2_pub,
+            DevicePolicy {
+                name: "dev2".into(),
+                enabled: true,
+                ..Default::default()
+            },
+        )])?;
+        Ok("reloaded 1 device".into())
+    });
+
+    let srv = start_saturn_server(
+        cfg,
+        identity,
+        server_key,
+        vec![(
+            verifying_key_bytes(&dev1),
+            DevicePolicy {
+                name: "dev1".into(),
+                enabled: true,
+                ..Default::default()
+            },
+        )],
+        Some(reload_cb),
+    )
+    .await
+    .unwrap();
+    *auth_slot.lock().unwrap() = Some(srv.auth.clone());
+    let admin_addr = srv.admin_addr.unwrap();
+
+    // Unauthenticated /reload is rejected, authenticated /reload succeeds.
+    let unauth = http_req(admin_addr, "POST", "/reload", None).await;
+    assert!(unauth.starts_with("HTTP/1.1 401"), "unauth={unauth}");
+    let reloaded = http_req(admin_addr, "POST", "/reload", Some("adm-secret-123")).await;
+    assert!(reloaded.starts_with("HTTP/1.1 200"), "reloaded={reloaded}");
+
+    // dev2 is now enrolled and can relay traffic; dev1 was removed.
+    let pool2 = SessionPool::new(SessionPoolConfig {
+        addresses: vec![srv.quic_addr.to_string()],
+        sni: "localhost".into(),
+        cert_mode: ServerCertMode::PinnedSha256(pin),
+        device_key: dev2,
+        enroll_grant: None,
+        transport: TransportMode::Quic,
+        stealth: false,
+        padding: false,
+        keepalive: Duration::from_secs(5),
+        idle_timeout: Duration::from_secs(30),
+        protect_socket: None,
+    });
+    let socks2 = start_socks5_listener("127.0.0.1:0".parse().unwrap(), pool2.clone(), false, 16)
+        .await
+        .unwrap();
+    assert_eq!(
+        socks5_tcp_echo(socks2.local_addr, tcp_target, b"after-reload").await,
+        b"after-reload"
+    );
+
+    let pool1 = SessionPool::new(SessionPoolConfig {
+        addresses: vec![srv.quic_addr.to_string()],
+        sni: "localhost".into(),
+        cert_mode: ServerCertMode::PinnedSha256(pin),
+        device_key: dev1,
+        enroll_grant: None,
+        transport: TransportMode::Quic,
+        stealth: false,
+        padding: false,
+        keepalive: Duration::from_secs(5),
+        idle_timeout: Duration::from_secs(30),
+        protect_socket: None,
+    });
+    assert!(pool1.get_or_connect().await.is_err());
+
+    socks2.task.abort();
+    pool2.close().await;
+    pool1.close().await;
+    srv.shutdown().await;
+}
+
+#[tokio::test]
+async fn upstream_socks5_forwarding_and_ssrf_check_work() {
+    let echo_target = spawn_echo_tcp().await;
+
+    // Minimal mock upstream RFC 1928 SOCKS5 server forwarding to echo_target.
+    let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = upstream_listener.local_addr().unwrap();
+    let upstream_task = tokio::spawn(async move {
+        while let Ok((mut s, _)) = upstream_listener.accept().await {
+            tokio::spawn(async move {
+                let mut g = [0u8; 3];
+                if s.read_exact(&mut g).await.is_err() {
+                    return;
+                }
+                let _ = s.write_all(&[0x05, 0x00]).await;
+                let mut req = [0u8; 10];
+                if s.read_exact(&mut req).await.is_err() {
+                    return;
+                }
+                let ip = std::net::Ipv4Addr::new(req[4], req[5], req[6], req[7]);
+                let port = u16::from_be_bytes([req[8], req[9]]);
+                let Ok(mut out) = tokio::net::TcpStream::connect((ip, port)).await else {
+                    let _ = s.write_all(&[0x05, 0x05, 0, 1, 0, 0, 0, 0, 0, 0]).await;
+                    return;
+                };
+                let _ = s.write_all(&[0x05, 0x00, 0, 1, 0, 0, 0, 0, 0, 0]).await;
+                let _ = tokio::io::copy_bidirectional(&mut s, &mut out).await;
+            });
+        }
+    });
+
+    let server_key = generate_signing_key();
+    let device_key = generate_signing_key();
+    let identity = TlsIdentity::from_signing_key(&server_key, "localhost").unwrap();
+    let pin = identity.leaf_sha256;
+
+    // 1. With allow_private = false, loopback target must be blocked even with socks5_upstream!
+    let mut cfg_ssrf = ServerConfig {
+        listen_udp: "127.0.0.1:0".into(),
+        stealth: true,
+        ..Default::default()
+    };
+    cfg_ssrf.egress.allow_private = false;
+    cfg_ssrf.egress.socks5_upstream = Some(upstream_addr.to_string());
+    let srv_ssrf = start_saturn_server(
+        cfg_ssrf,
+        identity.clone(),
+        server_key.clone(),
+        vec![(
+            verifying_key_bytes(&device_key),
+            DevicePolicy {
+                name: "u".into(),
+                enabled: true,
+                ..Default::default()
+            },
+        )],
+        None,
+    )
+    .await
+    .unwrap();
+    let pool_ssrf = SessionPool::new(SessionPoolConfig {
+        addresses: vec![srv_ssrf.quic_addr.to_string()],
+        sni: "localhost".into(),
+        cert_mode: ServerCertMode::PinnedSha256(pin),
+        device_key: device_key.clone(),
+        enroll_grant: None,
+        transport: TransportMode::Quic,
+        stealth: true,
+        padding: false,
+        keepalive: Duration::from_secs(5),
+        idle_timeout: Duration::from_secs(30),
+        protect_socket: None,
+    });
+    let socks_ssrf =
+        start_socks5_listener("127.0.0.1:0".parse().unwrap(), pool_ssrf.clone(), false, 16)
+            .await
+            .unwrap();
+    let rep = socks5_tcp_echo_once(socks_ssrf.local_addr, echo_target, b"blocked").await;
+    assert_eq!(rep, Err(0x02));
+    socks_ssrf.task.abort();
+    pool_ssrf.close().await;
+    srv_ssrf.shutdown().await;
+
+    // 2. With allow_private = true, traffic cascades through upstream SOCKS5 cleanly.
+    let mut cfg_ok = ServerConfig {
+        listen_udp: "127.0.0.1:0".into(),
+        stealth: true,
+        ..Default::default()
+    };
+    cfg_ok.egress.allow_private = true;
+    cfg_ok.egress.socks5_upstream = Some(upstream_addr.to_string());
+    let srv_ok = start_saturn_server(
+        cfg_ok,
+        identity,
+        server_key,
+        vec![(
+            verifying_key_bytes(&device_key),
+            DevicePolicy {
+                name: "u".into(),
+                enabled: true,
+                ..Default::default()
+            },
+        )],
+        None,
+    )
+    .await
+    .unwrap();
+    let pool_ok = SessionPool::new(SessionPoolConfig {
+        addresses: vec![srv_ok.quic_addr.to_string()],
+        sni: "localhost".into(),
+        cert_mode: ServerCertMode::PinnedSha256(pin),
+        device_key,
+        enroll_grant: None,
+        transport: TransportMode::Quic,
+        stealth: true,
+        padding: false,
+        keepalive: Duration::from_secs(5),
+        idle_timeout: Duration::from_secs(30),
+        protect_socket: None,
+    });
+    let socks_ok =
+        start_socks5_listener("127.0.0.1:0".parse().unwrap(), pool_ok.clone(), false, 16)
+            .await
+            .unwrap();
+    assert_eq!(
+        socks5_tcp_echo(socks_ok.local_addr, echo_target, b"via-upstream").await,
+        b"via-upstream"
+    );
+
+    socks_ok.task.abort();
+    pool_ok.close().await;
+    srv_ok.shutdown().await;
+    upstream_task.abort();
+}
+
+#[tokio::test]
+async fn policy_quota_enforcement_rejects_after_limit() {
+    let tcp_target = spawn_echo_tcp().await;
+    let server_key = generate_signing_key();
+    let device_key = generate_signing_key();
+    let identity = TlsIdentity::from_signing_key(&server_key, "localhost").unwrap();
+    let pin = identity.leaf_sha256;
+
+    let mut cfg = ServerConfig {
+        listen_udp: "127.0.0.1:0".into(),
+        stealth: false,
+        ..Default::default()
+    };
+    cfg.egress.allow_private = true;
+    let srv = start_saturn_server(
+        cfg,
+        identity,
+        server_key,
+        vec![(
+            verifying_key_bytes(&device_key),
+            DevicePolicy {
+                name: "capped".into(),
+                enabled: true,
+                quota_bytes: Some(20),
+                ..Default::default()
+            },
+        )],
+        None,
+    )
+    .await
+    .unwrap();
+
+    let pool1 = SessionPool::new(SessionPoolConfig {
+        addresses: vec![srv.quic_addr.to_string()],
+        sni: "localhost".into(),
+        cert_mode: ServerCertMode::PinnedSha256(pin),
+        device_key: device_key.clone(),
+        enroll_grant: None,
+        transport: TransportMode::Quic,
+        stealth: false,
+        padding: false,
+        keepalive: Duration::from_secs(5),
+        idle_timeout: Duration::from_secs(30),
+        protect_socket: None,
+    });
+    let socks = start_socks5_listener("127.0.0.1:0".parse().unwrap(), pool1.clone(), false, 16)
+        .await
+        .unwrap();
+    // Send 15 bytes in + 15 bytes out = 30 bytes >= 20 byte quota.
+    let reply = socks5_tcp_echo(socks.local_addr, tcp_target, b"0123456789abcde").await;
+    assert_eq!(reply, b"0123456789abcde");
+    socks.task.abort();
+    pool1.close().await;
+
+    // Next session must be rejected due to QuotaExceeded.
+    let pool2 = SessionPool::new(SessionPoolConfig {
+        addresses: vec![srv.quic_addr.to_string()],
+        sni: "localhost".into(),
+        cert_mode: ServerCertMode::PinnedSha256(pin),
+        device_key,
+        enroll_grant: None,
+        transport: TransportMode::Quic,
+        stealth: false,
+        padding: false,
+        keepalive: Duration::from_secs(5),
+        idle_timeout: Duration::from_secs(30),
+        protect_socket: None,
+    });
+    let err = pool2.get_or_connect().await.err().unwrap();
+    assert!(err.to_string().contains("QuotaExceeded"), "err={err}");
+
+    pool2.close().await;
+    srv.shutdown().await;
+}
+
+#[tokio::test]
+async fn short_tcp_probe_gets_immediate_decoy_response() {
+    let server_key = generate_signing_key();
+    let identity = TlsIdentity::from_signing_key(&server_key, "localhost").unwrap();
+    let pin = identity.leaf_sha256;
+
+    let mut cfg = ServerConfig {
+        listen_udp: "127.0.0.1:0".into(),
+        stealth: true,
+        ..Default::default()
+    };
+    cfg.decoy.body = Some("short-probe-decoy".into());
+    let srv = start_saturn_server(cfg, identity, server_key, vec![], None)
+        .await
+        .unwrap();
+    let tcp_addr = srv.tcp_addr.unwrap();
+
+    let tls_cfg =
+        build_rustls_client_config(&ServerCertMode::PinnedSha256(pin), vec![ALPN_H2.to_vec()])
+            .unwrap();
+    let connector = TlsConnector::from(Arc::new(tls_cfg));
+    let raw_tcp = tokio::net::TcpStream::connect(tcp_addr).await.unwrap();
+    let mut probe_tls = connector
+        .connect(
+            rustls::pki_types::ServerName::try_from("localhost").unwrap(),
+            raw_tcp,
+        )
+        .await
+        .unwrap();
+    // 6-byte probe (<8 bytes): must NOT stall 10s on read_exact.
+    probe_tls.write_all(b"GET /\n").await.unwrap();
+    let mut probe_resp = String::new();
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        probe_tls.read_to_string(&mut probe_resp),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(
+        probe_resp.contains("short-probe-decoy"),
+        "resp={probe_resp}"
+    );
+
     srv.shutdown().await;
 }
 

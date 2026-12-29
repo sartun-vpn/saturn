@@ -3,6 +3,7 @@ name = "saturn-core"
 description = "SATURN core wire primitives: datagram framing, control messages, Ed25519 authentication, and replay-protected sessions"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true

@@ -1,1 +1,7 @@
 target/
+*.key
+*.der
+*.pem
+server.toml
+devices.toml
+client.toml

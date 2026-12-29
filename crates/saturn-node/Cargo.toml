@@ -3,6 +3,7 @@ name = "saturn-node"
 description = "SATURN v1.0 node: QUIC/H3 & TCP/TLS H2 stealth transport, decoy responder, UDP/DNS relay, user-space TUN stack, admin API, and CLI binaries"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true

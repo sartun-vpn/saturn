@@ -56,26 +56,16 @@ impl TestPki {
     pub(crate) fn from_signing_key(
         server_key: &SigningKey,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
-        const ED25519_PKCS8_PREFIX: [u8; 16] = [
-            0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22,
-            0x04, 0x20,
-        ];
-        let mut pkcs8 = Vec::with_capacity(ED25519_PKCS8_PREFIX.len() + 32);
-        pkcs8.extend_from_slice(&ED25519_PKCS8_PREFIX);
-        pkcs8.extend_from_slice(&server_key.to_bytes());
-        let key = PrivatePkcs8KeyDer::from(pkcs8);
-        let key_pair = rcgen::KeyPair::from_pkcs8_der_and_sign_algo(&key, &rcgen::PKCS_ED25519)?;
-        let mut params = rcgen::CertificateParams::new(vec![DEFAULT_SNI.to_string()])?;
-        params.distinguished_name = rcgen::DistinguishedName::new();
-        params
-            .distinguished_name
-            .push(rcgen::DnType::CommonName, DEFAULT_SNI);
-        // Fixed deterministic validity window keeps cert DER stable for a given server key.
-        params.not_before = rcgen::date_time_ymd(2025, 1, 1);
-        params.not_after = rcgen::date_time_ymd(2035, 1, 1);
-        let cert = params.self_signed(&key_pair)?;
-        let cert = CertificateDer::from(cert.der().to_vec());
-        Ok(Self { cert, key })
+        let mut id = crate::tls::TlsIdentity::from_signing_key(server_key, DEFAULT_SNI)?;
+        let cert = id
+            .certs
+            .drain(..)
+            .next()
+            .ok_or("missing generated server cert")?;
+        Ok(Self {
+            cert,
+            key: PrivatePkcs8KeyDer::from(id.key_der),
+        })
     }
 }
 

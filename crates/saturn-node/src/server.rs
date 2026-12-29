@@ -8,7 +8,9 @@ use std::time::Instant;
 use ed25519_dalek::SigningKey;
 use quinn::Endpoint;
 use saturn_core::control::{ControlMessage, RejectReason};
-use saturn_core::session::{AuthServer, DetailedAuthOutcome};
+use saturn_core::session::{
+    AuthServer, DetailedAuthOutcome, DeviceAccount, DEFAULT_MAX_PACKET_SIZE,
+};
 use saturn_core::{
     ALPN_H2, ALPN_H3, ALPN_HTTP11, ALPN_SATURN, SATURN_AUTH_REJECT_CODE, TCP_AUTH_PREFACE,
     TLS_CHANNEL_BINDING_LABEL,
@@ -51,6 +53,14 @@ impl RunningServer {
     }
 }
 
+struct SessionGuard(Arc<DeviceAccount>);
+
+impl Drop for SessionGuard {
+    fn drop(&mut self) {
+        self.0.session_ended();
+    }
+}
+
 pub async fn start_saturn_server(
     cfg: ServerConfig,
     identity: TlsIdentity,
@@ -58,7 +68,9 @@ pub async fn start_saturn_server(
     devices: Vec<([u8; 32], saturn_core::session::DevicePolicy)>,
     reload_cb: Option<ReloadCallback>,
 ) -> Result<RunningServer, Box<dyn std::error::Error + Send + Sync>> {
-    let mut auth_srv = AuthServer::new(&server_key, cfg.egress.max_skew_ms);
+    let idle_secs = cfg.egress.idle_timeout_secs.clamp(1, u16::MAX as u64) as u16;
+    let mut auth_srv = AuthServer::new(&server_key, cfg.egress.max_skew_ms)
+        .with_limits(DEFAULT_MAX_PACKET_SIZE, idle_secs);
     for (pk, policy) in devices {
         let _ = auth_srv.enroll_with_policy(pk, policy);
     }
@@ -143,9 +155,9 @@ pub async fn start_saturn_server(
                         return;
                     };
 
-                    let outcome = {
+                    let (outcome, reserved_guard) = {
                         let mut a = auth.lock().await;
-                        match ControlMessage::decode(&frame) {
+                        let out = match ControlMessage::decode(&frame) {
                             Ok(ControlMessage::AuthRequest(req)) => {
                                 a.authenticate_detailed(&req, &binding, now_ms())
                             }
@@ -156,7 +168,14 @@ pub async fn start_saturn_server(
                                 reason: RejectReason::BadSignature,
                                 detail: "invalid control frame".into(),
                             }),
-                        }
+                        };
+                        let guard = if let DetailedAuthOutcome::Accepted { ref account, .. } = out {
+                            account.session_started();
+                            Some(SessionGuard(account.clone()))
+                        } else {
+                            None
+                        };
+                        (out, guard)
                     };
 
                     let account = match outcome {
@@ -204,7 +223,7 @@ pub async fn start_saturn_server(
                         }
                     };
 
-                    account.session_started();
+                    let _session_guard = reserved_guard;
                     account.record_ip(peer_ip, now_ms());
 
                     // Keep Stream 0 alive to answer Ping -> Pong for live client RTT.
@@ -237,7 +256,6 @@ pub async fn start_saturn_server(
                             .await;
                         });
                     }
-                    account.session_ended();
                 });
             }
         }));
@@ -291,19 +309,36 @@ pub async fn start_saturn_server(
                         return;
                     };
 
-                    // Read the first 8 bytes: Saturn clients send TCP_AUTH_PREFACE; probers send HTTP.
-                    // A single TLS read may return a short fragment on some platforms, so use read_exact.
+                    // Read up to 8 bytes: Saturn clients send TCP_AUTH_PREFACE; probers send HTTP
+                    // (including short <8-byte probes like "GET /\n"). Detect mismatches immediately.
                     let mut preface = [0u8; 8];
-                    let Ok(Ok(_)) = tokio::time::timeout(
+                    let mut filled = 0usize;
+                    let first = tokio::time::timeout(
                         DEFAULT_HANDSHAKE_TIMEOUT,
-                        tls.read_exact(&mut preface),
+                        tls.read(&mut preface[..1]),
                     )
-                    .await
-                    else {
+                    .await;
+                    let Ok(Ok(n)) = first else {
                         return;
                     };
-                    if preface != TCP_AUTH_PREFACE {
-                        serve_decoy_tcp(tls, &preface, &decoy).await;
+                    if n == 0 {
+                        return;
+                    }
+                    filled += n;
+                    while filled < 8 && preface[..filled] == TCP_AUTH_PREFACE[..filled] {
+                        match tokio::time::timeout(
+                            std::time::Duration::from_millis(500),
+                            tls.read(&mut preface[filled..]),
+                        )
+                        .await
+                        {
+                            Ok(Ok(0)) | Err(_) => break,
+                            Ok(Ok(m)) => filled += m,
+                            Ok(Err(_)) => return,
+                        }
+                    }
+                    if filled < 8 || preface != TCP_AUTH_PREFACE {
+                        serve_decoy_tcp(tls, &preface[..filled], &decoy).await;
                         return;
                     }
 
@@ -326,9 +361,9 @@ pub async fn start_saturn_server(
                         return;
                     };
 
-                    let outcome = {
+                    let (outcome, reserved_guard) = {
                         let mut a = auth.lock().await;
-                        match ControlMessage::decode(&frame) {
+                        let out = match ControlMessage::decode(&frame) {
                             Ok(ControlMessage::AuthRequest(req)) => {
                                 a.authenticate_detailed(&req, &binding, now_ms())
                             }
@@ -339,7 +374,14 @@ pub async fn start_saturn_server(
                                 reason: RejectReason::BadSignature,
                                 detail: "invalid control frame".into(),
                             }),
-                        }
+                        };
+                        let guard = if let DetailedAuthOutcome::Accepted { ref account, .. } = out {
+                            account.session_started();
+                            Some(SessionGuard(account.clone()))
+                        } else {
+                            None
+                        };
+                        (out, guard)
                     };
 
                     let account = match outcome {
@@ -377,9 +419,12 @@ pub async fn start_saturn_server(
                         }
                     };
 
-                    account.session_started();
+                    let _session_guard = reserved_guard;
                     account.record_ip(peer.ip().to_string(), now_ms());
                     let mux = MuxConnection::new(tls, false);
+                    mux.set_idle_timeout(std::time::Duration::from_secs(
+                        egress.idle_timeout_secs.max(15),
+                    ));
                     while let Some((psend, precv)) = mux.accept_bi().await {
                         let eg = egress.clone();
                         let acc = account.clone();
@@ -388,7 +433,6 @@ pub async fn start_saturn_server(
                                 .await;
                         });
                     }
-                    account.session_ended();
                 });
             }
         }));

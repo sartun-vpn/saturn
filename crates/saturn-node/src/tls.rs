@@ -13,7 +13,10 @@ use quinn::{
     ClientConfig as QuinnClientConfig, ServerConfig as QuinnServerConfig, TransportConfig, VarInt,
 };
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
+use rustls::pki_types::{
+    CertificateDer, PrivateKeyDer, PrivatePkcs1KeyDer, PrivatePkcs8KeyDer, PrivateSec1KeyDer,
+    ServerName, UnixTime,
+};
 use rustls::{DigitallySignedStruct, Error as RustlsError, RootCertStore, SignatureScheme};
 use sha2::{Digest, Sha256};
 
@@ -27,25 +30,27 @@ pub fn cert_sha256(cert_der: &[u8]) -> [u8; 32] {
 }
 
 /// Loaded TLS certificate chain and private key.
+#[derive(Clone, Copy)]
+pub enum KeyKind {
+    Pkcs1,
+    Pkcs8,
+    Sec1,
+}
+
 #[derive(Clone)]
 pub struct TlsIdentity {
     pub certs: Vec<CertificateDer<'static>>,
     pub key_der: Vec<u8>,
-    pub key_is_pkcs8: bool,
+    pub key_kind: KeyKind,
     pub leaf_sha256: [u8; 32],
 }
 
 impl TlsIdentity {
     pub fn private_key(&self) -> PrivateKeyDer<'static> {
-        if self.key_is_pkcs8 {
-            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(self.key_der.clone()))
-        } else {
-            rustls_pemfile::private_key(&mut BufReader::new(self.key_der.as_slice()))
-                .ok()
-                .flatten()
-                .unwrap_or_else(|| {
-                    PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(self.key_der.clone()))
-                })
+        match self.key_kind {
+            KeyKind::Pkcs1 => PrivateKeyDer::Pkcs1(PrivatePkcs1KeyDer::from(self.key_der.clone())),
+            KeyKind::Pkcs8 => PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(self.key_der.clone())),
+            KeyKind::Sec1 => PrivateKeyDer::Sec1(PrivateSec1KeyDer::from(self.key_der.clone())),
         }
     }
 
@@ -64,18 +69,17 @@ impl TlsIdentity {
         let mut key_reader = BufReader::new(key_bytes.as_slice());
         let key = rustls_pemfile::private_key(&mut key_reader)?
             .ok_or("no private key found in key_path")?;
-        let (key_der, key_is_pkcs8) = match key {
-            PrivateKeyDer::Pkcs8(k) => (k.secret_pkcs8_der().to_vec(), true),
-            other => {
-                let _ = other;
-                (key_bytes, false)
-            }
+        let (key_kind, key_der) = match key {
+            PrivateKeyDer::Pkcs1(k) => (KeyKind::Pkcs1, k.secret_pkcs1_der().to_vec()),
+            PrivateKeyDer::Pkcs8(k) => (KeyKind::Pkcs8, k.secret_pkcs8_der().to_vec()),
+            PrivateKeyDer::Sec1(k) => (KeyKind::Sec1, k.secret_sec1_der().to_vec()),
+            _ => return Err("unsupported private key format".into()),
         };
         let leaf_sha256 = cert_sha256(certs[0].as_ref());
         Ok(Self {
             certs,
             key_der,
-            key_is_pkcs8,
+            key_kind,
             leaf_sha256,
         })
     }
@@ -112,7 +116,7 @@ impl TlsIdentity {
         Ok(Self {
             certs: vec![CertificateDer::from(der)],
             key_der: pkcs8,
-            key_is_pkcs8: true,
+            key_kind: KeyKind::Pkcs8,
             leaf_sha256,
         })
     }

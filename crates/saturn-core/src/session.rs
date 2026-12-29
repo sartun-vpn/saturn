@@ -15,6 +15,7 @@ use crate::PROTOCOL_VERSION;
 pub const DEFAULT_MAX_PACKET_SIZE: u16 = 1350;
 pub const DEFAULT_IDLE_TIMEOUT_SECS: u16 = 60;
 const MAX_REPLAY_ENTRIES: usize = 65_536;
+const MAX_NONCES_PER_DEVICE: usize = 1024;
 
 /// Policy governing an enrolled device.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -111,10 +112,11 @@ impl DeviceAccount {
         self.active_sessions.fetch_add(1, Ordering::Relaxed);
     }
 
+    #[allow(deprecated)]
     pub fn session_ended(&self) {
         let _ = self
             .active_sessions
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
                 Some(v.saturating_sub(1))
             });
     }
@@ -182,7 +184,7 @@ pub struct AuthServer {
     server_pubkey: [u8; 32],
     devices: HashMap<[u8; 32], Arc<DeviceAccount>>,
     used_grants: HashMap<[u8; 16], u64>,
-    seen_nonces: HashMap<([u8; 32], [u8; 16]), u64>,
+    seen_nonces: HashMap<[u8; 32], HashMap<[u8; 16], u64>>,
     max_skew_ms: u64,
     next_session_id: u64,
     session_count: u64,
@@ -261,10 +263,13 @@ impl AuthServer {
             }
         }
         self.devices = next;
+        self.seen_nonces
+            .retain(|pk, _| self.devices.contains_key(pk));
         Ok(())
     }
 
     /// Enroll a device by verifying a server-signed, one-use grant.
+    /// If the device is already enrolled, its existing policy is preserved and `Ok(false)` is returned.
     pub fn enroll(&mut self, grant: &EnrollmentGrant, now_ms: u64) -> Result<bool, ProtocolError> {
         self.used_grants.retain(|_, exp| *exp > now_ms);
         grant.verify(&self.server_pubkey, now_ms)?;
@@ -275,10 +280,14 @@ impl AuthServer {
             return Err(ProtocolError::AuthFailed);
         }
         self.used_grants.insert(grant.nonce, grant.expires_at_ms);
+        if self.devices.contains_key(&grant.device_pubkey) {
+            return Ok(false);
+        }
         self.enroll_direct(grant.device_pubkey)
     }
 
     pub fn revoke(&mut self, device_pubkey: &[u8; 32]) -> bool {
+        self.seen_nonces.remove(device_pubkey);
         self.devices.remove(device_pubkey).is_some()
     }
 
@@ -308,6 +317,18 @@ impl AuthServer {
         channel_binding: &[u8; 32],
         now_ms: u64,
     ) -> DetailedAuthOutcome {
+        if req.version != PROTOCOL_VERSION {
+            return DetailedAuthOutcome::StealthReject(AuthReject {
+                reason: RejectReason::UnsupportedVersion,
+                detail: format!("protocol version {}", req.version),
+            });
+        }
+        if now_ms.abs_diff(req.timestamp_ms) > self.max_skew_ms {
+            return DetailedAuthOutcome::StealthReject(AuthReject {
+                reason: RejectReason::Expired,
+                detail: "auth timestamp outside allowed window".into(),
+            });
+        }
         let grant = match EnrollmentGrant::decode(grant_bytes) {
             Ok(g) => g,
             Err(_) => {
@@ -391,13 +412,14 @@ impl AuthServer {
             });
         }
 
-        self.seen_nonces.retain(|_, exp| *exp >= now_ms);
-        let replay_key = (req.device_pubkey, req.session_nonce);
-        if self.seen_nonces.contains_key(&replay_key) {
-            return DetailedAuthOutcome::StealthReject(AuthReject {
-                reason: RejectReason::PolicyDenied,
-                detail: "replayed auth nonce".into(),
-            });
+        if let Some(device_nonces) = self.seen_nonces.get_mut(&req.device_pubkey) {
+            device_nonces.retain(|_, exp| *exp >= now_ms);
+            if device_nonces.contains_key(&req.session_nonce) {
+                return DetailedAuthOutcome::StealthReject(AuthReject {
+                    reason: RejectReason::PolicyDenied,
+                    detail: "replayed auth nonce".into(),
+                });
+            }
         }
 
         // Enforce device policy only after valid Ed25519 signature verification.
@@ -433,7 +455,8 @@ impl AuthServer {
             });
         }
 
-        if self.seen_nonces.len() >= MAX_REPLAY_ENTRIES {
+        let device_nonces = self.seen_nonces.entry(req.device_pubkey).or_default();
+        if device_nonces.len() >= MAX_NONCES_PER_DEVICE {
             return DetailedAuthOutcome::RejectKnownDevice(AuthReject {
                 reason: RejectReason::PolicyDenied,
                 detail: "auth replay cache full, retry later".into(),
@@ -443,7 +466,7 @@ impl AuthServer {
             .timestamp_ms
             .saturating_add(self.max_skew_ms)
             .max(now_ms.saturating_add(self.max_skew_ms));
-        self.seen_nonces.insert(replay_key, expires_at);
+        device_nonces.insert(req.session_nonce, expires_at);
 
         let session_id = self.next_session_id;
         self.next_session_id = self.next_session_id.wrapping_add(1);
@@ -766,6 +789,81 @@ mod tests {
         let req2 = request(&device2, [9u8; 16], 5_000, &TEST_BINDING);
         assert!(matches!(
             server.authenticate_with_grant(&grant2.encode(), &req2, &TEST_BINDING, 5_000),
+            DetailedAuthOutcome::Accepted { .. }
+        ));
+    }
+
+    #[test]
+    fn grant_not_consumed_on_skew_or_version_and_preserves_existing_policy() {
+        let server_key = key(1);
+        let mut server = AuthServer::new(&server_key, 1_000);
+        let device = key(7);
+        let pubkey = verifying_key_bytes(&device);
+
+        // Pre-enroll disabled device with custom policy.
+        server
+            .enroll_with_policy(
+                pubkey,
+                DevicePolicy {
+                    name: "vip".into(),
+                    enabled: false,
+                    max_sessions: 3,
+                    quota_bytes: Some(5000),
+                    expires_at_ms: Some(99_999),
+                },
+            )
+            .unwrap();
+
+        let grant = EnrollmentGrant::issue(&server_key, pubkey, 20_000, [0xAA; 16]);
+        let skewed = request(&device, [1; 16], 10_000, &TEST_BINDING);
+        assert!(matches!(
+            server.authenticate_with_grant(&grant.encode(), &skewed, &TEST_BINDING, 5_000),
+            DetailedAuthOutcome::StealthReject(r) if r.reason == RejectReason::Expired
+        ));
+
+        // Grant must not have been consumed by the skewed attempt, and policy must be intact.
+        let in_window = request(&device, [2; 16], 5_000, &TEST_BINDING);
+        assert!(matches!(
+            server.authenticate_with_grant(&grant.encode(), &in_window, &TEST_BINDING, 5_000),
+            DetailedAuthOutcome::RejectKnownDevice(r) if r.reason == RejectReason::PolicyDenied
+        ));
+        let policy = server.account(&pubkey).unwrap().policy();
+        assert!(!policy.enabled);
+        assert_eq!(policy.name, "vip");
+        assert_eq!(policy.max_sessions, 3);
+        assert_eq!(policy.quota_bytes, Some(5000));
+    }
+
+    #[test]
+    fn per_device_replay_limit_isolates_other_devices() {
+        let server_key = key(1);
+        let mut server = AuthServer::new(&server_key, 60_000);
+        let noisy = key(7);
+        let clean = key(8);
+        server.enroll_direct(verifying_key_bytes(&noisy)).unwrap();
+        server.enroll_direct(verifying_key_bytes(&clean)).unwrap();
+
+        for i in 0..MAX_NONCES_PER_DEVICE {
+            let mut nonce = [0u8; 16];
+            nonce[..8].copy_from_slice(&(i as u64).to_be_bytes());
+            let req = request(&noisy, nonce, 5_000, &TEST_BINDING);
+            assert!(matches!(
+                server.authenticate_detailed(&req, &TEST_BINDING, 5_000),
+                DetailedAuthOutcome::Accepted { .. }
+            ));
+        }
+
+        // Noisy device now hits its per-device limit.
+        let overflow = request(&noisy, [0xFF; 16], 5_000, &TEST_BINDING);
+        assert!(matches!(
+            server.authenticate_detailed(&overflow, &TEST_BINDING, 5_000),
+            DetailedAuthOutcome::RejectKnownDevice(r) if r.reason == RejectReason::PolicyDenied
+        ));
+
+        // Clean device is unaffected.
+        let clean_req = request(&clean, [1; 16], 5_000, &TEST_BINDING);
+        assert!(matches!(
+            server.authenticate_detailed(&clean_req, &TEST_BINDING, 5_000),
             DetailedAuthOutcome::Accepted { .. }
         ));
     }

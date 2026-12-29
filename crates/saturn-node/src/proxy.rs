@@ -96,11 +96,14 @@ pub fn is_restricted_egress_ip(ip: IpAddr) -> bool {
             if let Some(mapped) = v6.to_ipv4_mapped() {
                 return is_restricted_ipv4(mapped);
             }
+            let seg0 = v6.segments()[0];
             v6.is_loopback()
                 || v6.is_unspecified()
                 || v6.is_multicast()
-                || v6.is_unicast_link_local()
-                || v6.is_unique_local()
+                // fe80::/10 link-local
+                || (seg0 & 0xffc0) == 0xfe80
+                // fc00::/7 unique local (ULA)
+                || (seg0 & 0xfe00) == 0xfc00
         }
     }
 }
@@ -111,6 +114,7 @@ fn is_restricted_ipv4(v4: Ipv4Addr) -> bool {
         || v4.is_private()
         || v4.is_link_local()
         || v4.is_unspecified()
+        || o[0] == 0
         || v4.is_broadcast()
         || v4.is_multicast()
         // CGNAT 100.64.0.0/10
@@ -681,6 +685,7 @@ mod tests {
     #[test]
     fn egress_acl_blocks_private_loopback_metadata_and_mapped_v6() {
         assert!(is_restricted_egress_ip("127.0.0.1".parse().unwrap()));
+        assert!(is_restricted_egress_ip("0.1.2.3".parse().unwrap()));
         assert!(is_restricted_egress_ip("10.0.0.1".parse().unwrap()));
         assert!(is_restricted_egress_ip("172.16.5.1".parse().unwrap()));
         assert!(is_restricted_egress_ip("192.168.1.1".parse().unwrap()));
@@ -936,20 +941,31 @@ mod tests {
         ep1.close(0u32.into(), b"restart");
         let _ = tokio::time::timeout(Duration::from_secs(2), ep1.wait_idle()).await;
         task1.abort();
+        let _ = task1.await;
         drop(ep1);
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        let (ep2, _task2) = spawn_proxy_server_with_config(
-            server_addr,
-            server_key,
-            &[device_pub],
-            now_ms(),
-            ProxyServerConfig {
-                allow_private: true,
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
+
+        let mut ep2_opt = None;
+        for _ in 0..40 {
+            match spawn_proxy_server_with_config(
+                server_addr,
+                server_key.clone(),
+                &[device_pub],
+                now_ms(),
+                ProxyServerConfig {
+                    allow_private: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            {
+                Ok(pair) => {
+                    ep2_opt = Some(pair);
+                    break;
+                }
+                Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
+            }
+        }
+        let (ep2, _task2) = ep2_opt.expect("restarted server failed to rebind");
 
         let mut client = TcpStream::connect(proxy.local_addr).await.unwrap();
         client.write_all(&[5, 1, 0]).await.unwrap();

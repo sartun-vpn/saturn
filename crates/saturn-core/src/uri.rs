@@ -82,7 +82,7 @@ impl SaturnUri {
         };
 
         let (query, fragment) = match after_scheme.split_once('#') {
-            Some((q, f)) => (q, Some(percent_decode(f)?)),
+            Some((q, f)) => (q, Some(percent_decode(f, false)?)),
             None => (after_scheme, None),
         };
 
@@ -97,7 +97,7 @@ impl SaturnUri {
                 continue;
             }
             let (k, v_raw) = pair.split_once('=').unwrap_or((pair, ""));
-            let v = percent_decode(v_raw)?;
+            let v = percent_decode(v_raw, false)?;
             match k {
                 "addr" | "address" | "server" => {
                     for item in v.split(',') {
@@ -145,7 +145,11 @@ impl SaturnUri {
                     }
                 }
                 "sub" if !v.trim().is_empty() => {
-                    uri.subscription_url = Some(v.trim().to_owned());
+                    let sub_url = v.trim();
+                    if !is_https_url(sub_url) {
+                        return Err(ProtocolError::InvalidField("sub must be https:// URL"));
+                    }
+                    uri.subscription_url = Some(sub_url.to_owned());
                 }
                 "name" if !v.trim().is_empty() => {
                     query_name = Some(v.trim().to_owned());
@@ -200,7 +204,11 @@ impl SaturnUri {
             params.push(format!("dns={}", percent_encode(&self.dns.join(","))));
         }
         if let Some(sub) = &self.subscription_url {
+            let sub = sub.trim();
             if !sub.is_empty() {
+                if !is_https_url(sub) {
+                    return Err(ProtocolError::InvalidField("sub must be https:// URL"));
+                }
                 params.push(format!("sub={}", percent_encode(sub)));
             }
         }
@@ -239,7 +247,11 @@ fn percent_encode(input: &str) -> String {
     out
 }
 
-fn percent_decode(input: &str) -> Result<String, ProtocolError> {
+fn is_https_url(s: &str) -> bool {
+    s.len() > 8 && s[..8].eq_ignore_ascii_case("https://")
+}
+
+fn percent_decode(input: &str, plus_as_space: bool) -> Result<String, ProtocolError> {
     let raw = input.as_bytes();
     let mut out = Vec::with_capacity(raw.len());
     let mut i = 0;
@@ -254,7 +266,7 @@ fn percent_decode(input: &str) -> Result<String, ProtocolError> {
                 out.push((hi << 4) | lo);
                 i += 3;
             }
-            b'+' => {
+            b'+' if plus_as_space => {
                 out.push(b' ');
                 i += 1;
             }
@@ -324,5 +336,24 @@ mod tests {
         let legacy2 = format!("{}{}", "sa", "r://?abc");
         assert!(SaturnUri::parse(&legacy1).is_err());
         assert!(SaturnUri::parse(&legacy2).is_err());
+        assert!(SaturnUri::parse("saturn://v1?sub=http://example.com/s/tok").is_err());
+    }
+
+    #[test]
+    fn fragment_and_query_preserve_literal_plus() {
+        let uri = SaturnUri::parse(
+            "saturn://v1?addr=1.2.3.4:443&enroll=ab+cd&sub=https://ex.com/s/a+b&sni=edge+1.ex.com&name=My+Node#US+East",
+        )
+        .unwrap();
+        assert_eq!(uri.enroll_grant.as_deref(), Some("ab+cd"));
+        assert_eq!(
+            uri.subscription_url.as_deref(),
+            Some("https://ex.com/s/a+b")
+        );
+        assert_eq!(uri.sni, "edge+1.ex.com");
+        assert_eq!(uri.name.as_deref(), Some("US+East"));
+
+        let qname = SaturnUri::parse("saturn://v1?addr=1.2.3.4:443&name=My+Node").unwrap();
+        assert_eq!(qname.name.as_deref(), Some("My+Node"));
     }
 }

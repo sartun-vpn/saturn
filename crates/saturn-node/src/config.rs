@@ -149,11 +149,11 @@ impl ServerConfig {
             } else {
                 df.clone()
             };
-            if resolved.exists() {
-                let text = std::fs::read_to_string(&resolved)?;
-                let parsed: DevicesFile = toml::from_str(&text)?;
-                raw_list.extend(parsed.devices);
-            }
+            let text = std::fs::read_to_string(&resolved).map_err(|e| {
+                format!("failed to read devices_file '{}': {e}", resolved.display())
+            })?;
+            let parsed: DevicesFile = toml::from_str(&text)?;
+            raw_list.extend(parsed.devices);
         }
         let mut out = Vec::with_capacity(raw_list.len());
         for d in raw_list {
@@ -499,5 +499,35 @@ impl Default for TelemetryConfig {
             stats_interval_ms: default_stats_interval_ms(),
             stdin_shutdown: false,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_devices_file_returns_error() {
+        let cfg = ServerConfig {
+            devices_file: Some(PathBuf::from("nonexistent_devices_file_12345.toml")),
+            ..Default::default()
+        };
+        let err = cfg.load_all_devices(None).unwrap_err();
+        assert!(err
+            .to_string()
+            .contains("nonexistent_devices_file_12345.toml"));
+    }
+
+    #[test]
+    fn client_config_parses_use_webpki_and_empty_pin() {
+        let raw = r#"
+[server]
+addresses = ["127.0.0.1:443"]
+pin_sha256 = ""
+use_webpki = true
+"#;
+        let cfg: ClientConfig = toml::from_str(raw).unwrap();
+        assert_eq!(cfg.server.pin_sha256.as_deref(), Some(""));
+        assert!(cfg.server.use_webpki);
     }
 }

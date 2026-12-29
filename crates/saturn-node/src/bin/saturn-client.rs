@@ -31,6 +31,7 @@ Options:
   --sni <NAME>                TLS SNI hostname (default: localhost)
   --pin-file <PATH>           Pinned server DER certificate
   --pin-sha256 <64-hex>       Pinned server TLS cert SHA-256 fingerprint
+  --use-webpki                Verify server certificate with system WebPKI roots
   --transport <auto|quic|tcp> Transport mode (default: auto)
   --no-stealth                Disable stealth H3/H2 ALPN
   --no-padding                Disable handshake random padding
@@ -109,6 +110,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let mut listen_str: Option<String> = None;
     let mut pin_file: Option<PathBuf> = None;
     let mut pin_sha256: Option<String> = None;
+    let mut use_webpki_override: Option<bool> = None;
     let mut sni: Option<String> = None;
     let mut transport_override: Option<String> = None;
     let mut stealth_override: Option<bool> = None;
@@ -141,6 +143,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             "--listen" => listen_str = Some(next_val(flag, inline, &mut iter)?),
             "--pin-file" => pin_file = Some(PathBuf::from(next_val(flag, inline, &mut iter)?)),
             "--pin-sha256" => pin_sha256 = Some(next_val(flag, inline, &mut iter)?),
+            "--use-webpki" => use_webpki_override = Some(true),
             "--transport" => transport_override = Some(next_val(flag, inline, &mut iter)?),
             "--no-stealth" => stealth_override = Some(false),
             "--no-padding" => padding_override = Some(false),
@@ -186,6 +189,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     if let Some(p) = pin_sha256 {
         cfg.server.pin_sha256 = Some(p);
     }
+    if let Some(w) = use_webpki_override {
+        cfg.server.use_webpki = w;
+    }
     if let Some(t) = transport_override {
         cfg.server.transport = t;
     }
@@ -226,16 +232,32 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     };
 
     // Resolve certificate pinning mode.
-    let cert_mode = if let Some(ref pin_hex) = cfg.server.pin_sha256 {
+    let normalized_pin = cfg
+        .server
+        .pin_sha256
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let normalized_cert_file = cfg
+        .server
+        .pin_cert_file
+        .as_ref()
+        .filter(|p| !p.as_os_str().is_empty());
+    let cert_mode = if let Some(pin_hex) = normalized_pin {
         ServerCertMode::PinnedSha256(decode_hex_32(pin_hex)?)
-    } else if let Some(ref pf) = cfg.server.pin_cert_file {
+    } else if let Some(pf) = normalized_cert_file {
         let bytes = std::fs::read(pf)?;
         if bytes.is_empty() {
             return Err(format!("pin file '{}' is empty", pf.display()).into());
         }
         ServerCertMode::PinnedDer(CertificateDer::from(bytes))
-    } else {
+    } else if cfg.server.use_webpki {
         ServerCertMode::WebPki
+    } else {
+        return Err(
+            "no server certificate pin configured (set pin_sha256, pin_cert_file, or use_webpki = true)"
+                .into(),
+        );
     };
 
     let enroll_grant = match cfg.server.enroll_grant {
@@ -310,7 +332,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
     // Optional OS TUN listener (Windows Wintun).
     #[cfg(windows)]
+    let mut active_tun: Option<Arc<dyn saturn_node::tun::PacketIo>> = None;
+    #[cfg(windows)]
     if cfg.listener.tun.enabled {
+        if cfg.listener.tun.kill_switch {
+            events::emit_log(
+                "info",
+                "tun.kill_switch is enabled; OS firewall rules must be managed by the desktop supervisor",
+            );
+        }
         let mut server_ips = Vec::new();
         for a in &cfg.server.addresses {
             if let Ok(sa) = a.parse::<SocketAddr>() {
@@ -322,10 +352,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let tun_io = saturn_node::tun::os_tun::WintunPacketIo::open(
             &cfg.listener.tun.device_name,
             &cfg.listener.tun.ipv4,
+            cfg.listener.tun.ipv6.as_deref(),
             cfg.listener.tun.mtu,
             &cfg.listener.tun.dns,
+            &cfg.listener.tun.included_routes,
+            &cfg.listener.tun.excluded_routes,
             &server_ips,
         )?;
+        active_tun = Some(tun_io.clone());
         let tun_pool = pool.clone();
         let tun_stop = stop.clone();
         let mtu = cfg.listener.tun.mtu;
@@ -337,9 +371,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             }
         }));
     }
+    #[cfg(not(windows))]
+    if cfg.listener.tun.enabled {
+        return Err(
+            "OS TUN mode in saturn-client CLI is only supported on Windows; use saturn-ffi on Unix"
+                .into(),
+        );
+    }
 
     wait_shutdown_signal(cfg.telemetry.stdin_shutdown, stop.clone()).await;
     events::emit_state("disconnected", None, None);
+    #[cfg(windows)]
+    if let Some(tun_io) = active_tun.take() {
+        tun_io.shutdown();
+    }
     pool.close().await;
     for t in tasks {
         t.abort();

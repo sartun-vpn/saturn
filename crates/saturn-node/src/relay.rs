@@ -3,12 +3,14 @@
 //! and per-device byte accounting with quota enforcement.
 
 use std::io::ErrorKind;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
 use saturn_core::session::DeviceAccount;
-use saturn_core::stream::{TargetAddr, UdpPacket, STREAM_DNS, STREAM_TCP, STREAM_UDP};
+use saturn_core::stream::{
+    TargetAddr, UdpPacket, MAX_UDP_PACKET, STREAM_DNS, STREAM_TCP, STREAM_UDP,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{lookup_host, TcpStream, UdpSocket};
 
@@ -145,6 +147,45 @@ async fn handle_tcp_relay(
     relay_tcp_to_target(addr, send, recv, egress, account, timeout).await
 }
 
+async fn target_allowed_for_upstream(
+    addr: &TargetAddr,
+    egress: &EgressConfig,
+    timeout: Duration,
+) -> bool {
+    if egress.allow_private {
+        return true;
+    }
+    match addr {
+        TargetAddr::Ipv4(ip, _) => !is_restricted_egress_ip(IpAddr::V4(Ipv4Addr::from(*ip))),
+        TargetAddr::Ipv6(ip, _) => !is_restricted_egress_ip(IpAddr::V6(Ipv6Addr::from(*ip))),
+        TargetAddr::Domain(host, port) => {
+            let clean_host = host.trim().trim_end_matches('.');
+            if clean_host.is_empty() {
+                return false;
+            }
+            if let Ok(ip) = clean_host.parse::<IpAddr>() {
+                return !is_restricted_egress_ip(ip);
+            }
+            let lower = clean_host.to_ascii_lowercase();
+            if lower == "localhost"
+                || lower.ends_with(".localhost")
+                || lower.ends_with(".local")
+                || lower.ends_with(".internal")
+            {
+                return false;
+            }
+            match tokio::time::timeout(timeout, lookup_host((clean_host, *port))).await {
+                Ok(Ok(iter)) => {
+                    let resolved: Vec<SocketAddr> = iter.collect();
+                    !resolved.is_empty()
+                        && resolved.iter().all(|sa| !is_restricted_egress_ip(sa.ip()))
+                }
+                _ => false,
+            }
+        }
+    }
+}
+
 async fn relay_tcp_to_target(
     addr: TargetAddr,
     send: &mut TunnelSend,
@@ -154,6 +195,11 @@ async fn relay_tcp_to_target(
     timeout: Duration,
 ) -> std::io::Result<()> {
     let tcp = if let Some(ref upstream) = egress.socks5_upstream {
+        if !target_allowed_for_upstream(&addr, egress, timeout).await {
+            let _ = send.write_u8(REP_NOT_ALLOWED).await;
+            let _ = send.finish().await;
+            return Ok(());
+        }
         match tokio::time::timeout(timeout, dial_via_socks5(upstream, &addr)).await {
             Ok(Ok(s)) => s,
             Ok(Err(e)) => {
@@ -287,12 +333,30 @@ pub async fn dial_via_socks5(upstream: &str, target: &TargetAddr) -> std::io::Re
         }
         0x03 => {
             let len = s.read_u8().await? as usize;
+            if len == 0 {
+                return Err(std::io::Error::new(
+                    ErrorKind::InvalidData,
+                    "empty upstream SOCKS5 domain",
+                ));
+            }
             let mut rest = vec![0u8; len + 2];
             s.read_exact(&mut rest).await?;
         }
-        _ => {}
+        other => {
+            return Err(std::io::Error::new(
+                ErrorKind::InvalidData,
+                format!("unknown upstream SOCKS5 ATYP {other:#04x}"),
+            ));
+        }
     }
     Ok(s)
+}
+
+fn is_transient_udp_recv_err(err: &std::io::Error) -> bool {
+    err.kind() == ErrorKind::ConnectionReset
+        || err.kind() == ErrorKind::WouldBlock
+        || err.kind() == ErrorKind::Interrupted
+        || err.raw_os_error() == Some(10054)
 }
 
 /// Relay framed `UdpPacket`s bidirectionally over a `STREAM_UDP` stream.
@@ -303,58 +367,94 @@ async fn handle_udp_stream(
     account: &DeviceAccount,
     _timeout: Duration,
 ) -> std::io::Result<()> {
-    let sock = Arc::new(UdpSocket::bind("0.0.0.0:0").await?);
+    let sock_v4 = UdpSocket::bind("0.0.0.0:0").await?;
+    let sock_v6 = UdpSocket::bind("[::]:0").await.ok();
     let _ = send.write_u8(REP_SUCCEEDED).await;
     let idle = Duration::from_secs(egress.idle_timeout_secs.max(15));
 
-    let up_sock = sock.clone();
-    let last_session = Arc::new(std::sync::atomic::AtomicU32::new(0));
-    let up_session = last_session.clone();
+    let mut last_session = 0u32;
     let allow_private = egress.allow_private;
 
     let mut len_buf = [0u8; 2];
+    let mut recv_buf_v4 = vec![0u8; 65_535];
+    let mut recv_buf_v6 = vec![0u8; 65_535];
+
+    async fn recv_v6(
+        sock: &Option<UdpSocket>,
+        buf: &mut [u8],
+    ) -> std::io::Result<(usize, SocketAddr)> {
+        match sock {
+            Some(s) => s.recv_from(buf).await,
+            None => std::future::pending().await,
+        }
+    }
+
     loop {
-        tokio::select! {
+        let reply_pkt: Option<(usize, SocketAddr, &[u8])> = tokio::select! {
             res = tokio::time::timeout(idle, recv.read_exact(&mut len_buf)) => {
                 let Ok(Ok(())) = res else { break; };
                 let plen = u16::from_be_bytes(len_buf) as usize;
+                if plen == 0 || plen > MAX_UDP_PACKET + 512 {
+                    break;
+                }
                 let mut pkt_buf = vec![0u8; plen];
                 if recv.read_exact(&mut pkt_buf).await.is_err() {
                     break;
                 }
                 let Ok(pkt) = UdpPacket::decode(&pkt_buf) else { continue; };
-                up_session.store(pkt.session_id, std::sync::atomic::Ordering::Relaxed);
+                last_session = pkt.session_id;
                 if let Some(sa) = resolve_allowed_udp(&pkt.addr, allow_private).await {
                     account.add_bytes_in(pkt.payload.len() as u64);
-                    let _ = up_sock.send_to(&pkt.payload, sa).await;
+                    match sa {
+                        SocketAddr::V4(_) => {
+                            let _ = sock_v4.send_to(&pkt.payload, sa).await;
+                        }
+                        SocketAddr::V6(_) => {
+                            if let Some(ref s6) = sock_v6 {
+                                let _ = s6.send_to(&pkt.payload, sa).await;
+                            }
+                        }
+                    }
+                }
+                None
+            }
+            res = sock_v4.recv_from(&mut recv_buf_v4) => {
+                match res {
+                    Ok((n, from)) => Some((n, from, &recv_buf_v4[..n])),
+                    Err(ref e) if is_transient_udp_recv_err(e) => None,
+                    Err(_) => break,
                 }
             }
-            res = {
-                async {
-                    let mut buf = vec![0u8; 2048];
-                    up_sock.recv_from(&mut buf).await.map(|(n, from)| (buf, n, from))
+            res = recv_v6(&sock_v6, &mut recv_buf_v6) => {
+                match res {
+                    Ok((n, from)) => Some((n, from, &recv_buf_v6[..n])),
+                    Err(ref e) if is_transient_udp_recv_err(e) => None,
+                    Err(_) => break,
                 }
-            } => {
-                let Ok((buf, n, from)) = res else { break; };
-                let addr = match from.ip() {
-                    IpAddr::V4(v4) => TargetAddr::Ipv4(v4.octets(), from.port()),
-                    IpAddr::V6(v6) => TargetAddr::Ipv6(v6.octets(), from.port()),
-                };
-                let reply = UdpPacket {
-                    session_id: last_session.load(std::sync::atomic::Ordering::Relaxed),
-                    addr,
-                    payload: buf[..n].to_vec(),
-                };
-                let mut wire = Vec::new();
-                if reply.encode(&mut wire).is_err() { continue; }
-                let len = (wire.len() as u16).to_be_bytes();
-                account.add_bytes_out(n as u64);
-                if send.write_all(&len).await.is_err() || send.write_all(&wire).await.is_err() {
-                    break;
-                }
-                if account.quota_exceeded() {
-                    break;
-                }
+            }
+        };
+
+        if let Some((n, from, payload_slice)) = reply_pkt {
+            let addr = match from.ip() {
+                IpAddr::V4(v4) => TargetAddr::Ipv4(v4.octets(), from.port()),
+                IpAddr::V6(v6) => TargetAddr::Ipv6(v6.octets(), from.port()),
+            };
+            let reply = UdpPacket {
+                session_id: last_session,
+                addr,
+                payload: payload_slice.to_vec(),
+            };
+            let mut wire = Vec::new();
+            if reply.encode(&mut wire).is_err() || wire.len() > u16::MAX as usize {
+                continue;
+            }
+            let len = (wire.len() as u16).to_be_bytes();
+            account.add_bytes_out(n as u64);
+            if send.write_all(&len).await.is_err() || send.write_all(&wire).await.is_err() {
+                break;
+            }
+            if account.quota_exceeded() {
+                break;
             }
         }
     }
@@ -391,11 +491,38 @@ async fn handle_dns_stream(
         egress.dns_upstreams.clone()
     };
 
-    let sock = UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)).await?;
+    let mut sock_v4: Option<UdpSocket> = None;
+    let mut sock_v6: Option<UdpSocket> = None;
     let mut resp = vec![0u8; 4096];
     for up in upstreams {
         let Ok(target) = up.parse::<SocketAddr>() else {
             continue;
+        };
+        let sock = match target {
+            SocketAddr::V4(_) => {
+                if sock_v4.is_none() {
+                    sock_v4 =
+                        UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0))
+                            .await
+                            .ok();
+                }
+                match sock_v4.as_ref() {
+                    Some(s) => s,
+                    None => continue,
+                }
+            }
+            SocketAddr::V6(_) => {
+                if sock_v6.is_none() {
+                    sock_v6 =
+                        UdpSocket::bind(SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0))
+                            .await
+                            .ok();
+                }
+                match sock_v6.as_ref() {
+                    Some(s) => s,
+                    None => continue,
+                }
+            }
         };
         if sock.send_to(&query, target).await.is_err() {
             continue;
@@ -439,5 +566,58 @@ pub async fn resolve_allowed_udp(addr: &TargetAddr, allow_private: bool) -> Opti
                 .into_iter()
                 .find(|sa| allow_private || !is_restricted_egress_ip(sa.ip()))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn upstream_ssrf_blocks_trailing_dot_localhost_internal_and_dns_failures() {
+        let cfg = EgressConfig {
+            allow_private: false,
+            ..Default::default()
+        };
+        let timeout = Duration::from_secs(2);
+
+        for blocked_domain in [
+            "localhost",
+            "localhost.",
+            "sub.localhost.",
+            "printer.local.",
+            "metadata.google.internal.",
+            "127.0.0.1",
+            "0.1.2.3",
+            "::1",
+            "nonexistent.invalid.saturn.test",
+        ] {
+            let addr = TargetAddr::Domain(blocked_domain.into(), 80);
+            assert!(
+                !target_allowed_for_upstream(&addr, &cfg, timeout).await,
+                "expected {blocked_domain} to be blocked"
+            );
+        }
+
+        assert!(
+            target_allowed_for_upstream(&TargetAddr::Ipv4([1, 1, 1, 1], 443), &cfg, timeout).await
+        );
+        assert!(
+            !target_allowed_for_upstream(&TargetAddr::Ipv4([127, 0, 0, 1], 80), &cfg, timeout)
+                .await
+        );
+
+        let allow_cfg = EgressConfig {
+            allow_private: true,
+            ..Default::default()
+        };
+        assert!(
+            target_allowed_for_upstream(
+                &TargetAddr::Domain("sub.localhost.".into(), 80),
+                &allow_cfg,
+                timeout,
+            )
+            .await
+        );
     }
 }

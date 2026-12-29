@@ -103,10 +103,11 @@ fn load_or_create_server_key(
     }
 }
 
-fn load_identity(
+fn load_identity_inner(
     cfg: &ServerConfig,
     server_key: &SigningKey,
     base_dir: Option<&Path>,
+    write_cert_out: bool,
 ) -> Result<TlsIdentity, Box<dyn std::error::Error + Send + Sync>> {
     if let (Some(cert_p), Some(key_p)) = (&cfg.tls.cert_path, &cfg.tls.key_path) {
         let cert_r = resolve_path(cert_p, base_dir);
@@ -114,12 +115,22 @@ fn load_identity(
         TlsIdentity::from_pem_files(&cert_r, &key_r)
     } else {
         let id = TlsIdentity::from_signing_key(server_key, &cfg.tls.sni)?;
-        if let Some(ref cert_out) = cfg.tls.cert_out {
-            let out_p = resolve_path(cert_out, base_dir);
-            std::fs::write(&out_p, id.certs[0].as_ref())?;
+        if write_cert_out {
+            if let Some(ref cert_out) = cfg.tls.cert_out {
+                let out_p = resolve_path(cert_out, base_dir);
+                std::fs::write(&out_p, id.certs[0].as_ref())?;
+            }
         }
         Ok(id)
     }
+}
+
+fn load_identity(
+    cfg: &ServerConfig,
+    server_key: &SigningKey,
+    base_dir: Option<&Path>,
+) -> Result<TlsIdentity, Box<dyn std::error::Error + Send + Sync>> {
+    load_identity_inner(cfg, server_key, base_dir, true)
 }
 
 fn resolve_path(p: &Path, base: Option<&Path>) -> PathBuf {
@@ -172,15 +183,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     }
 
     let mut config_path: Option<PathBuf> = None;
-    let mut listen_str = "127.0.0.1:4433".to_string();
-    let mut cert_out = Some(PathBuf::from("server-cert.der"));
+    let mut listen_override: Option<String> = None;
+    let mut cert_out_override: Option<PathBuf> = None;
     let mut device_pubs: Vec<[u8; 32]> = Vec::new();
     let mut server_key_hex: Option<String> = None;
     let mut server_key_file: Option<PathBuf> = None;
-    let mut allow_private = false;
-    let mut stealth = true;
-    let mut metrics_listen: Option<String> = None;
-    let mut max_connections = 2048usize;
+    let mut allow_private_override = false;
+    let mut stealth_override: Option<bool> = None;
+    let mut metrics_override: Option<String> = None;
+    let mut max_connections_override: Option<usize> = None;
 
     let mut iter = args.into_iter();
     while let Some(arg) = iter.next() {
@@ -198,8 +209,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 return Ok(());
             }
             "--config" => config_path = Some(PathBuf::from(next_val(flag, inline, &mut iter)?)),
-            "--listen" => listen_str = next_val(flag, inline, &mut iter)?,
-            "--cert-out" => cert_out = Some(PathBuf::from(next_val(flag, inline, &mut iter)?)),
+            "--listen" => listen_override = Some(next_val(flag, inline, &mut iter)?),
+            "--cert-out" => {
+                cert_out_override = Some(PathBuf::from(next_val(flag, inline, &mut iter)?))
+            }
             "--device-pub" => {
                 let hex_val = next_val(flag, inline, &mut iter)?;
                 device_pubs.push(pubkey_from_hex(&hex_val)?);
@@ -208,18 +221,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             "--server-key-file" => {
                 server_key_file = Some(PathBuf::from(next_val(flag, inline, &mut iter)?));
             }
-            "--allow-private" => allow_private = true,
-            "--no-stealth" => stealth = false,
-            "--metrics" => metrics_listen = Some(next_val(flag, inline, &mut iter)?),
+            "--allow-private" => allow_private_override = true,
+            "--no-stealth" => stealth_override = Some(false),
+            "--metrics" => metrics_override = Some(next_val(flag, inline, &mut iter)?),
             "--loglvl" | "--logfile" | "--jobs" => {
                 let _ = next_val(flag, inline, &mut iter)?;
             }
             "--max-connections" => {
                 let raw = next_val(flag, inline, &mut iter)?;
-                max_connections = raw.parse::<usize>()?;
-                if max_connections == 0 {
+                let parsed = raw.parse::<usize>()?;
+                if parsed == 0 {
                     return Err("--max-connections must be >= 1".into());
                 }
+                max_connections_override = Some(parsed);
             }
             other => return Err(format!("unknown argument: {other}\n\n{USAGE}").into()),
         }
@@ -227,14 +241,43 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
     let (cfg, base_dir, server_key, devices) = if let Some(ref cp) = config_path {
         let base = cp.parent().filter(|p| !p.as_os_str().is_empty());
-        let cfg = ServerConfig::load(cp)?;
-        let key_file_resolved = cfg
-            .tls
-            .server_key_file
-            .as_ref()
-            .map(|p| resolve_path(p, base));
+        let mut cfg = ServerConfig::load(cp)?;
+        if let Some(l) = listen_override {
+            cfg.listen_udp = l.clone();
+            cfg.listen_tcp = Some(l);
+        }
+        if let Some(p) = cert_out_override {
+            cfg.tls.cert_out = Some(p);
+        }
+        if allow_private_override {
+            cfg.egress.allow_private = true;
+        }
+        if let Some(st) = stealth_override {
+            cfg.stealth = st;
+        }
+        if let Some(m) = metrics_override {
+            cfg.metrics.listen = Some(m);
+        }
+        if let Some(mc) = max_connections_override {
+            cfg.egress.max_connections = mc;
+        }
+        let key_file_resolved = server_key_file.or_else(|| {
+            cfg.tls
+                .server_key_file
+                .as_ref()
+                .map(|p| resolve_path(p, base))
+        });
         let sk = load_or_create_server_key(server_key_hex, key_file_resolved.as_deref())?;
-        let devs = cfg.load_all_devices(base)?;
+        let mut devs = cfg.load_all_devices(base)?;
+        for (i, pk) in device_pubs.iter().enumerate() {
+            devs.push((
+                *pk,
+                DevicePolicy {
+                    name: format!("cli-device-{}", i + 1),
+                    ..Default::default()
+                },
+            ));
+        }
         (cfg, base.map(|p| p.to_path_buf()), sk, devs)
     } else {
         if device_pubs.is_empty() {
@@ -242,16 +285,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 "provide --config <server.toml> or at least one --device-pub <64-hex>".into(),
             );
         }
+        let listen_str = listen_override.unwrap_or_else(|| "127.0.0.1:4433".to_string());
         let mut cfg = ServerConfig {
             listen_udp: listen_str.clone(),
             listen_tcp: Some(listen_str),
-            stealth,
+            stealth: stealth_override.unwrap_or(true),
             ..Default::default()
         };
-        cfg.tls.cert_out = cert_out;
-        cfg.egress.allow_private = allow_private;
-        cfg.egress.max_connections = max_connections;
-        cfg.metrics.listen = metrics_listen;
+        cfg.tls.cert_out = cert_out_override.or_else(|| Some(PathBuf::from("server-cert.der")));
+        cfg.egress.allow_private = allow_private_override;
+        cfg.egress.max_connections = max_connections_override.unwrap_or(2048);
+        cfg.metrics.listen = metrics_override;
         let sk = load_or_create_server_key(server_key_hex, server_key_file.as_deref())?;
         let devs: Vec<([u8; 32], DevicePolicy)> = device_pubs
             .iter()
@@ -356,11 +400,16 @@ fn cmd_keygen(args: &[String]) -> Result<(), Box<dyn std::error::Error + Send + 
     let mut out_path: Option<PathBuf> = None;
     let mut i = 0;
     while i < args.len() {
-        if args[i] == "--out" && i + 1 < args.len() {
-            out_path = Some(PathBuf::from(&args[i + 1]));
-            i += 2;
-        } else {
-            return Err(format!("unknown keygen arg: {}", args[i]).into());
+        match args[i].as_str() {
+            "-h" | "--help" => {
+                println!("Usage: saturn-server keygen [--out <server.key>]");
+                return Ok(());
+            }
+            "--out" if i + 1 < args.len() => {
+                out_path = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            other => return Err(format!("unknown keygen arg: {other}").into()),
         }
     }
     let key = generate_signing_key();
@@ -380,11 +429,16 @@ fn cmd_check_config(args: &[String]) -> Result<(), Box<dyn std::error::Error + S
     let mut config_path: Option<PathBuf> = None;
     let mut i = 0;
     while i < args.len() {
-        if args[i] == "--config" && i + 1 < args.len() {
-            config_path = Some(PathBuf::from(&args[i + 1]));
-            i += 2;
-        } else {
-            return Err(format!("unknown check-config arg: {}", args[i]).into());
+        match args[i].as_str() {
+            "-h" | "--help" => {
+                println!("Usage: saturn-server check-config --config <server.toml>");
+                return Ok(());
+            }
+            "--config" if i + 1 < args.len() => {
+                config_path = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            other => return Err(format!("unknown check-config arg: {other}").into()),
         }
     }
     let cp = config_path.ok_or("missing --config <server.toml>")?;
@@ -405,6 +459,10 @@ fn cmd_export(args: &[String]) -> Result<(), Box<dyn std::error::Error + Send + 
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "-h" | "--help" => {
+                println!("Usage: saturn-server export --config <server.toml> [--device <name>] [--address <host:port>] [--device-key <64-hex>] [--format uri|toml]");
+                return Ok(());
+            }
             "--config" if i + 1 < args.len() => {
                 config_path = Some(PathBuf::from(&args[i + 1]));
                 i += 2;
@@ -432,13 +490,36 @@ fn cmd_export(args: &[String]) -> Result<(), Box<dyn std::error::Error + Send + 
     let cp = config_path.ok_or("missing --config <server.toml>")?;
     let cfg = ServerConfig::load(&cp)?;
     let base = cp.parent().filter(|p| !p.as_os_str().is_empty());
-    let sk_path = cfg
-        .tls
-        .server_key_file
-        .as_ref()
-        .map(|p| resolve_path(p, base));
-    let sk = load_or_create_server_key(None, sk_path.as_deref())?;
-    let id = load_identity(&cfg, &sk, base)?;
+    let id = if let (Some(cert_p), Some(key_p)) = (&cfg.tls.cert_path, &cfg.tls.key_path) {
+        let cert_r = resolve_path(cert_p, base);
+        let key_r = resolve_path(key_p, base);
+        TlsIdentity::from_pem_files(&cert_r, &key_r)?
+    } else {
+        let sk_path = cfg
+            .tls
+            .server_key_file
+            .as_ref()
+            .map(|p| resolve_path(p, base));
+        let sk = if let Ok(h) = std::env::var("SATURN_SERVER_KEY") {
+            key_from_hex(&h, "SATURN_SERVER_KEY")?
+        } else if let Some(ref path) = sk_path {
+            if !path.exists() {
+                return Err(format!(
+                    "server_key_file '{}' does not exist (run keygen or start saturn-server first)",
+                    path.display()
+                )
+                .into());
+            }
+            let content = std::fs::read_to_string(path)?;
+            key_from_hex(&content, "server_key_file")?
+        } else {
+            return Err(
+                "export requires tls.cert_path/key_path, tls.server_key_file, or SATURN_SERVER_KEY"
+                    .into(),
+            );
+        };
+        load_identity_inner(&cfg, &sk, base, false)?
+    };
     let pin = encode_hex_32(&id.leaf_sha256);
     let addr = address.unwrap_or_else(|| cfg.listen_udp.clone());
     let uri = SaturnUri {

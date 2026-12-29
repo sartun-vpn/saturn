@@ -3,6 +3,7 @@ name = "saturn-ffi"
 description = "C-ABI and Android JNI bindings for embedding SATURN v1.0 client core in Android, iOS, macOS, and Windows apps"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true

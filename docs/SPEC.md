@@ -9,7 +9,7 @@ This document describes the v1.0.0 wire protocol implemented by `crates/saturn-c
 ## 1. Transport
 
 - **Primary transport:** QUIC v1 (RFC 9000) with TLS 1.3 (RFC 8446) over UDP using `quinn` + `rustls` (`ring`).
-- **Fallback transport (implemented):** TCP/TLS 1.3 with HTTP/2 framing, sharing the same endpoint configuration; if `listen_tcp` is omitted, the node listens on the same address as `listen_udp`. Clients use `transport = auto|quic|tcp`.
+- **Fallback transport (implemented):** TCP/TLS 1.3 with an 8-byte `TCP_AUTH_PREFACE` (`SAT1\x00\x01\r\n`) followed by control framing and post-`AuthOk` binary `MuxFrame` (`0x01`..`0x09`) multiplexing, sharing the same endpoint configuration; if `listen_tcp` is omitted, the node listens on the same address as `listen_udp`. Clients use `transport = auto|quic|tcp`.
 - **ALPN:** QUIC offers `h3` and `saturn/1`; TCP/TLS offers `h2` and `http/1.1` in stealth mode. Non-SATURN TLS traffic is handled by the decoy responder (HTTP/1.1, HTTP/2, or HTTP/3 depending on the listener).
 - **Stealth and padding:** browser-like ALPN and decoy responses are enabled by default (`stealth = true`); clients add random handshake padding by default (`padding = true`) and can disable either for debugging.
 - **Keepalive and idle timeout:** 10 s keepalive ping, 60 s idle timeout, automatic client reconnect on disconnect.
@@ -43,15 +43,18 @@ kind:u8 | length:u32(BE) | payload[length]
 | --- | --- | --- |
 | `0x01` | `Ping` | `nonce:u64(BE)` |
 | `0x02` | `Pong` | `nonce:u64(BE)` |
+| `0x03` | `Pad` | `padding[length]` (`length <= 1024`) |
 | `0x10` | `AuthRequest` | `version:u8 \| device_pubkey[32] \| session_nonce[16] \| timestamp_ms:u64(BE) \| signature[64]` |
 | `0x11` | `AuthOk` | `session_id:u64(BE) \| config_hash[32] \| max_packet_size:u16(BE) \| idle_timeout_secs:u16(BE)` |
 | `0x12` | `AuthReject` | `reason:u8 \| detail_len:u16(BE) \| detail_utf8[detail_len]` |
+| `0x13` | `EnrollRequest` | `grant_len:u16(BE) \| grant[grant_len] \| AuthRequest` |
+| `0x20` | `StatsReport` | `bytes_up:u64(BE) \| bytes_down:u64(BE) \| active_streams:u32(BE)` |
 
 `RejectReason`: `1` `UnknownDevice`, `2` `BadSignature`, `3` `Expired`, `4` `QuotaExceeded`, `5` `UnsupportedVersion`, `6` `PolicyDenied`.
 
 ## 4. Proxy Transport
 
-After `AuthOk`, each proxied flow is carried by its own QUIC bidirectional stream (or the equivalent multiplexed stream over TCP/TLS H2 fallback). TCP flows use RFC 1928 address types:
+After `AuthOk`, each proxied flow is carried by its own QUIC bidirectional stream (or multiplexed `MuxFrame` stream over TCP/TLS fallback). TCP flows use RFC 1928 address types:
 
 1. **Client → server target header:** `atyp:u8 | address | port:u16(BE)`
    - `atyp = 0x01`: IPv4 (4 bytes)
@@ -66,7 +69,7 @@ Additional v1.0 proxy surfaces:
 - **HTTP CONNECT:** local HTTP proxy listener for clients that do not speak SOCKS5.
 - **Upstream SOCKS5:** optional forwarding to an upstream SOCKS5 endpoint (used by panel and Xray cascades).
 - **TUN:** a user-space `smoltcp` stack forwards IPv4/IPv6 packets from Wintun (Windows) or `tun_fd` (Unix) through the tunnel, including DNS handling.
-- **Egress SSRF policy:** before dialing, the server resolves the target and rejects loopback, RFC 1918 private, CGNAT (`100.64.0.0/10`), link-local (`169.254.0.0/16`, `fe80::/10`), ULA (`fc00::/7`), unspecified, broadcast, multicast, and IPv4-mapped restricted IPv6 addresses unless `--allow-private` is passed.
+- **Egress SSRF policy:** before dialing, the server resolves the target and rejects loopback, RFC 1918 private, CGNAT (`100.64.0.0/10`), link-local (`169.254.0.0/16`, `fe80::/10`), ULA (`fc00::/7`), unspecified/`0.0.0.0/8`, broadcast, multicast, and IPv4-mapped restricted IPv6 addresses unless `--allow-private` is passed.
 
 ## 5. Datagram Framing
 

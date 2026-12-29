@@ -1,10 +1,38 @@
 //! Structured event emitter (`json` or `text`) for desktop/mobile supervisors.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::collections::HashMap;
+use std::io::Write as _;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use serde::Serialize;
 
 static JSON_MODE: AtomicBool = AtomicBool::new(false);
+static NEXT_LOG_LISTENER_ID: AtomicUsize = AtomicUsize::new(1);
+
+pub type LogListener = Arc<dyn Fn(&str, &str) + Send + Sync>;
+
+static LOG_LISTENERS: OnceLock<Mutex<HashMap<usize, LogListener>>> = OnceLock::new();
+
+fn listeners_map() -> &'static Mutex<HashMap<usize, LogListener>> {
+    LOG_LISTENERS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub fn register_log_listener(listener: LogListener) -> usize {
+    let id = NEXT_LOG_LISTENER_ID.fetch_add(1, Ordering::Relaxed);
+    listeners_map()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(id, listener);
+    id
+}
+
+pub fn unregister_log_listener(id: usize) {
+    listeners_map()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&id);
+}
 
 pub fn set_json_mode(enabled: bool) {
     JSON_MODE.store(enabled, Ordering::Relaxed);
@@ -12,6 +40,20 @@ pub fn set_json_mode(enabled: bool) {
 
 pub fn is_json_mode() -> bool {
     JSON_MODE.load(Ordering::Relaxed)
+}
+
+fn write_stdout_line(line: &str) {
+    let stdout = std::io::stdout();
+    let mut lock = stdout.lock();
+    let _ = writeln!(lock, "{line}");
+    let _ = lock.flush();
+}
+
+fn write_stderr_line(line: &str) {
+    let stderr = std::io::stderr();
+    let mut lock = stderr.lock();
+    let _ = writeln!(lock, "{line}");
+    let _ = lock.flush();
 }
 
 #[derive(Serialize)]
@@ -66,13 +108,13 @@ pub fn emit_state(state: &str, transport: Option<&str>, detail: Option<&str>) {
             detail,
         })
         .unwrap_or_default();
-        println!("{line}");
+        write_stdout_line(&line);
     } else {
         match (transport, detail) {
-            (Some(t), Some(d)) => println!("state={state} transport={t} ({d})"),
-            (Some(t), None) => println!("state={state} transport={t}"),
-            (None, Some(d)) => println!("state={state} ({d})"),
-            (None, None) => println!("state={state}"),
+            (Some(t), Some(d)) => write_stdout_line(&format!("state={state} transport={t} ({d})")),
+            (Some(t), None) => write_stdout_line(&format!("state={state} transport={t}")),
+            (None, Some(d)) => write_stdout_line(&format!("state={state} ({d})")),
+            (None, None) => write_stdout_line(&format!("state={state}")),
         }
     }
 }
@@ -85,9 +127,9 @@ pub fn emit_listener(kind: &str, addr: &str) {
             addr,
         })
         .unwrap_or_default();
-        println!("{line}");
+        write_stdout_line(&line);
     } else {
-        println!("saturn-client {kind} listening on {addr}");
+        write_stdout_line(&format!("saturn-client {kind} listening on {addr}"));
     }
 }
 
@@ -108,7 +150,7 @@ pub fn emit_stats(
             transport,
         })
         .unwrap_or_default();
-        println!("{line}");
+        write_stdout_line(&line);
     }
 }
 
@@ -120,13 +162,23 @@ pub fn emit_auth_error(reason: &str, detail: &str) {
             detail,
         })
         .unwrap_or_default();
-        println!("{line}");
+        write_stdout_line(&line);
     } else {
-        eprintln!("auth_error={reason}: {detail}");
+        write_stderr_line(&format!("auth_error={reason}: {detail}"));
     }
 }
 
 pub fn emit_log(level: &str, message: &str) {
+    let listeners: Vec<LogListener> = listeners_map()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .values()
+        .cloned()
+        .collect();
+    for listener in listeners {
+        listener(level, message);
+    }
+
     if is_json_mode() {
         let line = serde_json::to_string(&LogEvent {
             event: "log",
@@ -134,10 +186,10 @@ pub fn emit_log(level: &str, message: &str) {
             message,
         })
         .unwrap_or_default();
-        println!("{line}");
+        write_stdout_line(&line);
     } else if level == "error" || level == "warn" {
-        eprintln!("[{level}] {message}");
+        write_stderr_line(&format!("[{level}] {message}"));
     } else {
-        println!("[{level}] {message}");
+        write_stdout_line(&format!("[{level}] {message}"));
     }
 }
