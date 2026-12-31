@@ -5,7 +5,7 @@
 <p align="center">
   <a href="https://github.com/saturn-vpn/saturn/actions/workflows/ci.yml"><img src="https://github.com/saturn-vpn/saturn/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
   <a href="https://github.com/saturn-vpn/saturn/releases/latest"><img src="https://img.shields.io/github/v/release/saturn-vpn/saturn?color=5B8DEF&label=release" alt="Latest Release" /></a>
-  <a href="https://saturn-vpn.github.io/protocol/"><img src="https://img.shields.io/badge/docs-saturn-vpn.github.io-8B5CF6" alt="Docs" /></a>
+  <a href="https://saturn-vpn.github.io/protocol/"><img src="https://img.shields.io/badge/docs-saturn--vpn.github.io-8B5CF6" alt="Docs" /></a>
   <img src="https://img.shields.io/badge/rust-1.80%2B-F97316" alt="Rust 1.80+" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-10D99B" alt="MIT License" /></a>
 </p>
@@ -32,6 +32,17 @@ SATURN is an independent, high-speed, censorship-resistant VPN transport protoco
 - **Control plane:** loopback HTTP admin API (`/health`, `/stats`, `/clients`, `/reload`) and the canonical `saturn://v1` share URI.
 
 Full documentation is at **[https://saturn-vpn.github.io/](https://saturn-vpn.github.io/)** and in [`docs/`](docs/SPEC.md).
+
+## Architecture
+
+```mermaid
+flowchart LR
+  App["App / Browser / OS TUN"] -->|"SOCKS5 · HTTP CONNECT · TUN"| Client["saturn-client"]
+  Client -->|"QUIC/H3 (UDP) or TCP/TLS 1.3 H2"| Server["saturn-server"]
+  Server -->|"Unauthenticated probe"| Decoy["HTTP/1.1 · H2 · H3 Decoy"]
+  Server -->|"SSRF-filtered egress / upstream SOCKS5"| Net["Internet"]
+  Admin["saturn-panel / curl"] -->|"Loopback HTTP /health · /clients · /reload"| Server
+```
 
 ## Workspace crates
 
